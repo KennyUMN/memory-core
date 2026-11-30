@@ -1,5 +1,5 @@
 import asyncio
-from typing import Annotated, List, Optional, Dict, Any, Tuple
+from typing import Annotated, List, Literal, Optional, Dict, Any, Tuple
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header, HTTPException, Request, Depends, status
 from fastapi.responses import JSONResponse, HTMLResponse, Response, FileResponse
@@ -19,6 +19,7 @@ from reranker import RerankerClient, RerankError, RERANK_CANDIDATES
 from database import BULK_KINDS, redact_secrets, SupersedeError
 from usage import LoggedDatabase, current_agent, current_source
 import os
+import capture
 import skills
 
 MAX_FACTS, MAX_FACT_CHARS, MAX_K, MAX_QUERY_CHARS = 100, 20000, 50, 2000
@@ -31,8 +32,10 @@ DEFAULT_DELTA_LIMIT, MAX_DELTA_LIMIT = 50, 500
 # Initialize embedder & DB
 embedder = EmbedderClient()
 reranker = RerankerClient()
+extractor = capture.ExtractorClient()
 db = LoggedDatabase()
 skills.ensure_schema(db)
+capture.ensure_schema(db)
 log = logging.getLogger("memory-core")
 
 
@@ -394,6 +397,14 @@ class ForgetRequest(BaseModel):
 class SkillSourceRequest(BaseModel):
     url: Annotated[str, StringConstraints(max_length=300)]
 
+class ProposeRequest(BaseModel):
+    scope: Annotated[str, StringConstraints(min_length=1, max_length=MAX_SOURCE_CHARS)]
+    text: Annotated[str, StringConstraints(min_length=1, max_length=capture.MAX_DIGEST_CHARS)]
+    session_id: Optional[Annotated[str, StringConstraints(max_length=MAX_SOURCE_CHARS)]] = None
+
+class ApproveRequest(BaseModel):
+    content: Optional[Annotated[str, StringConstraints(max_length=MAX_FACT_CHARS)]] = None
+
 # Served at exactly /mcp; auth is enforced below, so Host-header rebinding checks are off.
 mcp_app = mcp.streamable_http_app(
     streamable_http_path="/mcp",
@@ -415,6 +426,7 @@ async def lifespan(app: FastAPI):
             pass
         await embedder.aclose()
         await reranker.aclose()
+        await extractor.aclose()
 
 
 app = FastAPI(title="Memory Core API", version="1.0.0", lifespan=lifespan,
@@ -460,9 +472,11 @@ def set_profile_api(req: ProfileRequest, agent: str = Depends(verify_token)):
     db.set_profile(req.key, req.value)
     return {"status": "ok", "key": req.key}
 
-@app.post("/api/v1/remember")
-async def remember_api(req: RememberRequest, agent: str = Depends(verify_token)):
-    facts = [redact_secrets(f) for f in req.facts]
+async def save_facts(facts: List[str], *, kind: str, scope: str, source: Optional[Dict[str, Any]],
+                     created_by: str, supersedes: Optional[int] = None,
+                     tags: Optional[List[str]] = None) -> Dict[str, Any]:
+    """The REST remember path: redact, embed (pending on failure), then store with dedup."""
+    facts = [redact_secrets(f) for f in facts]
     embedding_failed = False
     try:
         embeddings = await embedder.embed_passages(facts)
@@ -475,16 +489,22 @@ async def remember_api(req: RememberRequest, agent: str = Depends(verify_token))
         db.remember,
         facts=facts,
         embeddings=embeddings,
-        kind=req.kind,
-        scope=req.scope,
-        supersedes=req.supersedes,
-        tags=req.tags,
-        source=source_ref(req.source),
-        created_by=agent
+        kind=kind,
+        scope=scope,
+        supersedes=supersedes,
+        tags=tags,
+        source=source,
+        created_by=created_by
     )
     if embedding_failed:
         res["embedding_pending"] = True
     return res
+
+
+@app.post("/api/v1/remember")
+async def remember_api(req: RememberRequest, agent: str = Depends(verify_token)):
+    return await save_facts(req.facts, kind=req.kind, scope=req.scope, source=source_ref(req.source),
+                            created_by=agent, supersedes=req.supersedes, tags=req.tags)
 
 @app.post("/api/v1/recall")
 async def recall_api(req: RecallRequest, agent: str = Depends(verify_token)):
@@ -546,6 +566,59 @@ def memory_api(memory_id: int, agent: str = Depends(verify_token)):
     if detail is None:
         raise HTTPException(status_code=404, detail="Memory not found")
     return detail
+
+
+# --- Auto-capture inbox (LLM-proposed facts awaiting human review) ---
+
+def _proposal_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, capture.ProposalNotFound):
+        return HTTPException(status_code=404, detail="Proposal not found")
+    if isinstance(exc, capture.ProposalConflict):
+        return HTTPException(status_code=409, detail=str(exc))
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+PROPOSAL_ERRORS = (capture.ProposalNotFound, capture.ProposalConflict, ValueError)
+
+
+@app.post("/api/v1/propose")
+async def propose_api(req: ProposeRequest, agent: str = Depends(verify_token)):
+    if not extractor.enabled:
+        raise HTTPException(status_code=503,
+                            detail="auto-capture is off: set OPENROUTER_API_KEY on the server to enable fact extraction")
+    # Shielded so a client that times out (the SessionEnd hook) cannot cancel extraction halfway.
+    task = asyncio.create_task(capture.propose(db, extractor, embedder, req.scope.strip(), req.text,
+                                               req.session_id, agent))
+    try:
+        return await asyncio.shield(task)
+    except capture.ExtractError as exc:
+        log.warning("fact extraction failed: %s", exc)
+        raise HTTPException(status_code=502, detail=f"fact extraction failed: {exc}")
+
+
+@app.get("/api/v1/proposals")
+def proposals_api(status: Literal["pending", "approved", "rejected"] = "pending", scope: Optional[str] = None,
+                  limit: int = capture.DEFAULT_LIST_LIMIT, agent: str = Depends(verify_token)):
+    return {"items": capture.list_proposals(db, status=status, scope=scope, limit=limit)}
+
+
+@app.post("/api/v1/proposals/{proposal_id}/approve")
+async def approve_proposal_api(proposal_id: int, req: Optional[ApproveRequest] = None,
+                               agent: str = Depends(verify_token)):
+    async def save(facts: List[str], scope: str, source: Dict[str, Any]) -> Dict[str, Any]:
+        return await save_facts(facts, kind=capture.APPROVED_KIND, scope=scope, source=source, created_by=agent)
+    try:
+        return await capture.approve(db, proposal_id, req.content if req else None, save)
+    except PROPOSAL_ERRORS as exc:
+        raise _proposal_error(exc)
+
+
+@app.post("/api/v1/proposals/{proposal_id}/reject")
+async def reject_proposal_api(proposal_id: int, agent: str = Depends(verify_token)):
+    try:
+        return await capture.reject(db, proposal_id)
+    except PROPOSAL_ERRORS as exc:
+        raise _proposal_error(exc)
 
 
 # --- Skill sources (GitHub repos indexed as archived skills) ---

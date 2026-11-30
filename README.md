@@ -14,8 +14,24 @@ I run it on a home server and use it daily across agents, so a fact one agent le
 - **Write hygiene**: near-duplicate detection on `remember` (cosine ≥ 0.90 within a scope, skipped when dedup=True), explicit `supersedes` for replacing old facts (rejected with 409 if the target is missing or already retired), soft-delete with a reason on `forget` (persisted in `retired_reason`), and automatic redaction of API keys, AWS keys, PEM private keys, and tokens before storage.
 - **Resilient embeddings**: nullable embeddings allow saving memories when the embedder is unavailable (tracking pending row IDs for backfill via `missing_embeddings` and `set_embedding`).
 - **Per-agent auth and usage log**: each agent gets its own bearer token; every recall, remember, and forget is logged with the agent name, so the dashboard shows who uses what.
-- **Dashboard** at `/dashboard` for browsing memories, usage, and history.
+- **Dashboard** at `/dashboard` for browsing memories, usage, and history, and for reviewing auto-captured facts.
 - **Backups**: `backup.py` takes a consistent SQLite snapshot and keeps the newest 14.
+
+## Auto-capture inbox
+
+When a session ends, `hooks/capture_session.py` sends the tail of the conversation to `POST /api/v1/propose`. The server strips secrets from it, asks an LLM (`EXTRACT_MODEL` through OpenRouter, which needs `OPENROUTER_API_KEY`) for up to eight durable facts, drops any that are already stored, and queues the rest as proposals. Proposals live in their own table and never show up in recall. You review them in the dashboard's Inbox view; only approved facts become memories, and each one records its proposal and session in `source`.
+
+The hook uses only the standard library, scopes facts to `project:<repo folder>` (worktrees map to their main repo), and always exits 0, so a failed capture never breaks the session. Set `MEMORY_CORE_URL` and `MEMORY_CORE_TOKEN` in your shell, then add this to `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "SessionEnd": [
+      { "hooks": [ { "type": "command", "command": "python3 /path/to/memory-core/hooks/capture_session.py", "timeout": 15 } ] }
+    ]
+  }
+}
+```
 
 ## Stack
 
