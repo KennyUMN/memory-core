@@ -24,8 +24,10 @@ MAX_DIGEST_CHARS = 60000
 MAX_CANDIDATES = 8
 MAX_CANDIDATE_CHARS = 1000
 EXTRACT_TIMEOUT = float(os.getenv("EXTRACT_TIMEOUT", "45.0"))
-# A reworded repeat of a pending proposal is dropped at a lower bar than a repeat of a stored memory:
-# the pending original stays in the inbox, so a false match loses nothing.
+# A reworded repeat of a pending proposal is dropped at a lower bar than a repeat of a stored memory,
+# since the pending original stays reviewable. Trade-off: a correction of a pending fact (same subject,
+# new value, e.g. port 8420 -> 8421) also scores high, so the newer wording is dropped and the stale one
+# stays pending. The 0.85 default is not calibrated against the production embedder.
 PENDING_DUPLICATE_THRESHOLD = float(os.getenv("PENDING_DUPLICATE_THRESHOLD", "0.85"))
 # Newest pending proposals embedded per propose call; bounds the extra embedding batches.
 MAX_PENDING_COMPARED = 40
