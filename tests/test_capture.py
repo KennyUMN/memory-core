@@ -150,6 +150,53 @@ async def test_propose_skips_facts_already_pending(real_db, monkeypatch):
     assert len(capture.list_proposals(real_db, status="pending", scope=SCOPE)) == 1
 
 
+def with_cosine(anchor: List[float], cos: float, seed: int) -> List[float]:
+    """A unit vector whose cosine similarity to the unit vector `anchor` is exactly `cos`."""
+    other = unit_vector(seed)
+    dot = math.sumprod(other, anchor)
+    orth = [o - dot * a for o, a in zip(other, anchor)]
+    norm = math.sqrt(math.sumprod(orth, orth))
+    return [cos * a + math.sqrt(1 - cos * cos) * o / norm for a, o in zip(anchor, orth)]
+
+
+async def test_propose_skips_reworded_repeats_of_pending_proposals(real_db, monkeypatch):
+    first = "The capture hook gives up after 8 seconds."
+    reworded = "The SessionEnd hook times out at 8s while extraction can take 45s."
+    anchor = unit_vector(11)
+    vectors = {first: anchor, reworded: with_cosine(anchor, 0.87, 12)}
+    use_embedder(monkeypatch, lambda t: vectors.get(t, unit_vector(len(t))))
+    use_llm(monkeypatch, facts_reply([first]), [])
+    pid = (await propose()).json()["created"][0]["id"]
+
+    use_llm(monkeypatch, facts_reply([reworded, "A brand new fact about backups."]), [])
+    body = (await propose(session_id="s-2")).json()
+    assert [p["content"] for p in body["created"]] == ["A brand new fact about backups."]
+    [dupe] = body["duplicates"]
+    assert dupe["reason"] == "similar_pending" and dupe["proposal_id"] == pid
+    assert dupe["similarity"] == pytest.approx(0.87, abs=1e-3)
+    assert len(capture.list_proposals(real_db, status="pending", scope=SCOPE)) == 2
+
+
+async def test_pending_bar_is_lower_than_the_stored_memory_bar(real_db, monkeypatch):
+    anchor = unit_vector(21)
+    real_db.remember(facts=["Backups run nightly at 03:00."], embeddings=[anchor], scope=SCOPE)
+    use_llm(monkeypatch, facts_reply(["Backups happen every night, around three."]), [])
+    use_embedder(monkeypatch, lambda t: with_cosine(anchor, 0.87, 22))
+    body = (await propose()).json()
+    assert body["duplicates"] == [] and len(body["created"]) == 1
+
+
+async def test_pending_dedup_ignores_other_scopes_and_decided_proposals(real_db, monkeypatch):
+    fact = "Port 8420 serves the API."
+    use_embedder(monkeypatch, lambda t: unit_vector(5))
+    capture.add_proposals(real_db, "project:other", [fact], {}, "tester")
+    rejected = capture.add_proposals(real_db, SCOPE, ["Port 8420 serves the REST API."], {}, "tester")[0]["id"]
+    capture.decide(real_db, rejected, "rejected")
+    use_llm(monkeypatch, facts_reply([fact]), [])
+    body = (await propose()).json()
+    assert [p["content"] for p in body["created"]] == [fact]
+
+
 # ---------- review ----------
 
 async def seed_proposal(monkeypatch, fact: str = "Port 8420 serves the API.") -> int:

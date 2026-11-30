@@ -23,6 +23,11 @@ MAX_DIGEST_CHARS = 60000
 MAX_CANDIDATES = 8
 MAX_CANDIDATE_CHARS = 1000
 EXTRACT_TIMEOUT = float(os.getenv("EXTRACT_TIMEOUT", "45.0"))
+# A reworded repeat of a pending proposal is dropped at a lower bar than a repeat of a stored memory:
+# the pending original stays in the inbox, so a false match loses nothing.
+PENDING_DUPLICATE_THRESHOLD = float(os.getenv("PENDING_DUPLICATE_THRESHOLD", "0.85"))
+# Newest pending proposals embedded per propose call; bounds the extra embedding batches.
+MAX_PENDING_COMPARED = 40
 STATUSES = ("pending", "approved", "rejected")
 DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT = 50, 200
 APPROVED_KIND = "fact"
@@ -257,15 +262,25 @@ def _known(db, scope: str) -> Tuple[set, List[Tuple[int, str, Any]], set]:
     return {normalize(m["content"]) for m in mems}, vectors, {normalize(p["content"]) for p in pending}
 
 
-def _best_match(emb: List[float], vectors: List[Tuple[int, str, Any]]) -> Optional[Dict[str, Any]]:
-    best = max(((cosine_similarity(v, emb), mid, content) for mid, content, v in vectors), default=None)
-    if best is None or best[0] < DUPLICATE_THRESHOLD:
-        return None
-    return {"existing_id": best[1], "existing_content": best[2], "similarity": round(float(best[0]), 4)}
+def pending_texts(db, scope: str, limit: int = MAX_PENDING_COMPARED) -> List[Tuple[int, str]]:
+    """(id, content) of the newest pending proposals in a scope."""
+    with db._get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, content FROM proposals WHERE scope = ? AND status = 'pending' ORDER BY id DESC LIMIT ?",
+            (scope, limit),
+        ).fetchall()
+    return [(r["id"], r["content"]) for r in rows]
 
 
-def split_duplicates(db, scope: str, candidates: List[str],
-                     embeddings: Optional[List[List[float]]]) -> Tuple[List[str], List[Dict[str, Any]]]:
+def _best_match(emb: List[float], vectors: List[Tuple[int, str, Any]],
+                threshold: float) -> Optional[Tuple[float, int, str]]:
+    """(similarity, id, content) of the closest vector at or above threshold, or None."""
+    best = max(((cosine_similarity(v, emb), rid, content) for rid, content, v in vectors), default=None)
+    return best if best is not None and best[0] >= threshold else None
+
+
+def split_duplicates(db, scope: str, candidates: List[str], embeddings: Optional[List[List[float]]],
+                     pending_vectors: List[Tuple[int, str, Any]] = ()) -> Tuple[List[str], List[Dict[str, Any]]]:
     """(fresh, duplicates): candidates not yet in active memories or the pending inbox of this scope.
 
     Exact matches always count; cosine matches count only when embeddings are available."""
@@ -277,8 +292,12 @@ def split_duplicates(db, scope: str, candidates: List[str],
             dupes.append({"content": text, "reason": "exact"})
         elif key in pending:
             dupes.append({"content": text, "reason": "pending"})
-        elif embeddings and (match := _best_match(embeddings[i], vectors)):
-            dupes.append({"content": text, "reason": "similar", **match})
+        elif embeddings and (m := _best_match(embeddings[i], vectors, DUPLICATE_THRESHOLD)):
+            dupes.append({"content": text, "reason": "similar", "existing_id": m[1],
+                          "existing_content": m[2], "similarity": round(float(m[0]), 4)})
+        elif embeddings and (m := _best_match(embeddings[i], pending_vectors, PENDING_DUPLICATE_THRESHOLD)):
+            dupes.append({"content": text, "reason": "similar_pending", "proposal_id": m[1],
+                          "proposal_content": m[2], "similarity": round(float(m[0]), 4)})
         else:
             fresh.append(text)
     return fresh, dupes
@@ -301,8 +320,12 @@ async def propose(db, extractor: ExtractorClient, embedder, scope: str, text: st
     """Extract candidate facts from a digest and queue the new ones as pending proposals."""
     candidates = await extractor.extract(redact_secrets(text[:MAX_DIGEST_CHARS]))
     candidates = [c for c in (redact_secrets(c).strip() for c in candidates) if c]
-    embeddings = await _embed_or_none(embedder, candidates)
-    fresh, dupes = await asyncio.to_thread(split_duplicates, db, scope, candidates, embeddings)
+    pending = await asyncio.to_thread(pending_texts, db, scope) if candidates else []
+    vectors = await _embed_or_none(embedder, candidates + [content for _, content in pending])
+    embeddings = vectors[:len(candidates)] if vectors else None
+    pending_vectors = [(pid, content, v) for (pid, content), v in zip(pending, vectors[len(candidates):])] \
+        if vectors else []
+    fresh, dupes = await asyncio.to_thread(split_duplicates, db, scope, candidates, embeddings, pending_vectors)
     source = {"session_id": session_id} if session_id else {}
     created = await asyncio.to_thread(add_proposals, db, scope, fresh, source, agent)
     return {"created": created, "duplicates": dupes, "extracted": len(candidates)}
