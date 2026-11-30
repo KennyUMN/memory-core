@@ -384,6 +384,7 @@ main { grid-area: main; min-width: 0; max-width: 76rem; padding: var(--sp-6) var
 .rank-btn.is-retired .txt { text-decoration: line-through; text-decoration-color: var(--stamp-rule); color: var(--ink-3); }
 .pair { padding: var(--sp-3) 0; border-bottom: 1px dotted var(--rule-strong); }
 .pair-head { font: var(--t-xs)/1.4 var(--font-mono); color: var(--ink-2); }
+.pair .acts { display: flex; gap: var(--sp-1); margin-top: var(--sp-1); }
 .pair .rank-btn { grid-template-columns: 2.75rem minmax(0, 1fr); border-bottom: 0; padding: 6px 4px; }
 .pair .rank-btn .r { font: 600 var(--t-xs) var(--font-mono); color: var(--stamp); }
 
@@ -697,6 +698,7 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
         <article class="sheet wide">
           <h3>Look-alikes <small>word overlap, computed in this browser</small></h3>
           <div class="slot" id="alike"></div>
+          <p class="fine" id="alikeStatus" aria-live="polite"></p>
         </article>
       </div>
     </section>
@@ -1816,8 +1818,26 @@ function renderAlike(corpus) {
   box.replaceChildren(
     h("ul", { class: "plain" }, pairs.map((p, i) => h("li", { class: "pair" },
       h("p", { class: "pair-head" }, `${p.a.scope} · ${Math.round(p.sim * 100)}% of words shared`),
-      memButton(`a${i}-${p.a.id}`, p.a, "#" + p.a.id, null, null), memButton(`a${i}-${p.b.id}`, p.b, "#" + p.b.id, null, null)))),
-    h("p", { class: "fine" }, "A lexical check, not the server's embeddings. Pairs are candidates to merge or retire, not verdicts."));
+      memButton(`a${i}-${p.a.id}`, p.a, "#" + p.a.id, null, null), memButton(`a${i}-${p.b.id}`, p.b, "#" + p.b.id, null, null),
+      h("span", { class: "acts" },
+        h("button", { class: "btn small", type: "button", onclick: () => mergePair(corpus, p.a, p.b) }, `Keep #${p.a.id}`),
+        h("button", { class: "btn small", type: "button", onclick: () => mergePair(corpus, p.b, p.a) }, `Keep #${p.b.id}`))))),
+    h("p", { class: "fine" }, "A lexical check, not the server's embeddings. Keeping one card retires the other as a duplicate."));
+}
+
+async function mergePair(corpus, keep, drop) {
+  if (!confirm(`Retire #${drop.id} as a duplicate of #${keep.id}?`)) return;
+  try {
+    const r = await apiSend("POST", "/api/v1/forget", { id: drop.id, reason: `duplicate of #${keep.id}` });
+    if (!r.retired) throw new Error(`#${drop.id} was already retired`);
+    const now = new Date().toISOString();
+    const next = { ...corpus, items: corpus.items.map((m) => (m.id === drop.id ? { ...m, valid_to: now, retired_reason: `duplicate of #${keep.id}` } : m)) };
+    S.corpus = next;
+    renderAlike(next);
+    $("alikeStatus").textContent = `Retired #${drop.id}, kept #${keep.id}.`;
+  } catch (err) {
+    $("alikeStatus").textContent = `Could not retire #${drop.id}: ${err.message}`;
+  }
 }
 
 /* ---------- log ---------- */
