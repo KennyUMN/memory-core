@@ -1,4 +1,5 @@
 import sqlite3
+import difflib
 import json
 import re
 import logging
@@ -44,6 +45,38 @@ def age_days(ts: Optional[str], now: datetime) -> Optional[float]:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return round((now - dt).total_seconds() / SECONDS_PER_DAY, 1)
+
+
+# Scopes every agent shares; never offered as a "did you mean" for a project scope.
+SHARED_SCOPES = ("global", "skills-archive")
+MIN_SCOPE_KEY = 4
+SCOPE_NAME_RATIO = 0.75
+MAX_SIMILAR_SCOPES = 3
+
+
+def _scope_key(scope: str) -> str:
+    """Comparable form of a scope's name: no prefix, case, or punctuation ('project:Bandar-Tracker' -> 'bandartracker')."""
+    return re.sub(r"[^0-9a-z]", "", scope.split(":", 1)[-1].casefold())
+
+
+def similar_scopes(scope: str, counts: Dict[str, int], limit: int = MAX_SIMILAR_SCOPES) -> List[str]:
+    """Known scopes whose names look like `scope`, best match first, then by active memory count.
+
+    A name matches when one key contains the other (both at least MIN_SCOPE_KEY long) or when
+    difflib rates them at SCOPE_NAME_RATIO or higher."""
+    key = _scope_key(scope)
+    if len(key) < MIN_SCOPE_KEY:
+        return []
+    scored = []
+    for other, n in counts.items():
+        other_key = _scope_key(other)
+        if other == scope or other in SHARED_SCOPES or not other_key:
+            continue
+        contains = len(other_key) >= MIN_SCOPE_KEY and (key in other_key or other_key in key)
+        ratio = 1.0 if contains else difflib.SequenceMatcher(None, key, other_key).ratio()
+        if ratio >= SCOPE_NAME_RATIO:
+            scored.append((ratio, n, other))
+    return [s for _, _, s in sorted(scored, key=lambda t: (-t[0], -t[1], t[2]))[:limit]]
 
 
 def scope_filter(scope: Optional[str]) -> Tuple[str, List[str]]:
@@ -563,6 +596,23 @@ class MemoryDatabase:
                 f"SELECT MAX(valid_from) FROM memories WHERE valid_to IS NULL AND kind NOT IN ({bulk}) AND {clause}",
                 [*BULK_KINDS, *params],
             ).fetchone()[0]
+
+    def scope_hint(self, scope: Optional[str]) -> Optional[Dict[str, Any]]:
+        """For a scope with no active memories of its own, say so and name look-alike scopes that have some.
+
+        Recall in such a scope silently falls back to global, which hides a mistyped project name."""
+        if not scope or scope in ("all", "global"):
+            return None
+        with self._get_conn() as conn:
+            counts = {r[0]: r[1] for r in conn.execute(
+                "SELECT scope, COUNT(*) FROM memories WHERE valid_to IS NULL GROUP BY scope")}
+        if counts.get(scope):
+            return None
+        similar = similar_scopes(scope, counts)
+        message = f"No memories are stored under {scope}, so results come from global only."
+        if similar:
+            message += " Retry with one of similar_scopes."
+        return {"message": message, "similar_scopes": [{"scope": s, "active": counts[s]} for s in similar]}
 
     def delta(self, since: str, scope: Optional[str] = None, limit: int = 50) -> Dict[str, Any]:
         """Memories added and retired since a time, oldest first, skipping bulk kinds.

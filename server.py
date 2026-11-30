@@ -76,6 +76,12 @@ async def recall_ranked(query: str, q_emb: Optional[List[float]], k: int, **filt
     return [{**candidates[i], "rerank_score": round(score, 4)} for i, score in ranked[:k]]
 
 
+async def with_scope_hint(payload: Dict[str, Any], scope: Optional[str]) -> Dict[str, Any]:
+    """Add scope_hint when the scope holds no memories of its own (a mistyped project name, usually)."""
+    hint = await asyncio.to_thread(db.scope_hint, scope)
+    return {**payload, "scope_hint": hint} if hint else payload
+
+
 def mcp_author(agent_id: Optional[str]) -> str:
     """The token's identity, with a caller-supplied agent_id kept only as a sub-label."""
     token_agent = current_agent.get()
@@ -101,14 +107,14 @@ async def build_context_pack(scope: str, query: Optional[str], k: int) -> Dict[s
     else:
         memories = await asyncio.to_thread(db.recent, scope, None, k)
     episodes = await asyncio.to_thread(db.recent, scope, ["episode"], PACK_EPISODES)
-    return {
+    return await with_scope_hint({
         "scope": scope,
         "profile": await asyncio.to_thread(db.get_profile),
         "memories": memories,
         "recent_episodes": episodes,
         "to_verify": await asyncio.to_thread(db.needs_check, scope, PACK_TO_VERIFY),
         "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope),
-    }
+    }, scope)
 
 
 # Memory ids the embedder rejected as input; skipped until restart so one bad row cannot stall the queue.
@@ -209,7 +215,8 @@ async def memory_recall(
     Performs hybrid BM25 + Vector search fused with Reciprocal Rank Fusion (RRF),
     then reorders the top candidates with a cross-encoder reranker when one is configured.
     Each result carries age_days; newest_in_scope shows how fresh this scope's memory is.
-    
+    When the scope holds no memories of its own, scope_hint names look-alike scopes to retry with.
+
     Args:
         query: The search query or question
         scope: Target scope ('global', 'project:<name>', 'agent:<name>', or 'all')
@@ -225,12 +232,12 @@ async def memory_recall(
     q_emb = await embed_query_or_none(query)
     results = await recall_ranked(query, q_emb, k, scope=scope, kinds=kinds,
                                   include_superseded=include_superseded)
-    return {
+    return await with_scope_hint({
         "results": results,
         "count": len(results),
         "scope": scope,
         "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope)
-    }
+    }, scope)
 
 @mcp.tool()
 async def memory_remember(
@@ -539,8 +546,9 @@ async def recall_api(req: RecallRequest, agent: str = Depends(verify_token)):
     q_emb = await embed_query_or_none(query)
     results = await recall_ranked(query, q_emb, req.k, scope=req.scope, kinds=req.kinds,
                                   include_superseded=req.include_superseded)
-    return {"results": results, "count": len(results),
-            "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, req.scope)}
+    return await with_scope_hint({"results": results, "count": len(results),
+                                  "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, req.scope)},
+                                 req.scope)
 
 
 @app.post("/api/v1/context-pack")

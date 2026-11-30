@@ -46,6 +46,9 @@ class FakeDatabase:
     def newest_in_scope(self, scope: Optional[str] = None) -> Optional[str]:
         return None
 
+    def scope_hint(self, scope: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        return None
+
     def remember(
         self,
         facts: List[str],
