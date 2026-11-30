@@ -2,6 +2,7 @@ import importlib.util
 import io
 import json
 import subprocess
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -95,3 +96,32 @@ def test_main_always_exits_zero(stdin, monkeypatch):
     monkeypatch.setenv("MEMORY_CORE_TOKEN", "tok")
     monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
     assert hook.main() == 0
+
+
+def stdin_for_a_real_session(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEMORY_CORE_URL", "http://mc")
+    monkeypatch.setenv("MEMORY_CORE_TOKEN", "tok")
+    monkeypatch.setattr(hook, "project_scope", lambda cwd: "project:demo")
+    t = write_transcript(tmp_path / "t.jsonl", entries())
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"transcript_path": str(t), "cwd": str(tmp_path)})))
+
+
+def test_a_reply_timeout_says_the_server_is_still_working(tmp_path, monkeypatch, capsys):
+    stdin_for_a_real_session(tmp_path, monkeypatch)
+
+    def slow(*args):
+        raise TimeoutError("timed out")  # urllib raises it bare once the request was sent
+    monkeypatch.setattr(hook, "post", slow)
+    assert hook.main() == 0
+    err = capsys.readouterr().err
+    assert "still extracting" in err and "skipped" not in err
+
+
+def test_a_connect_timeout_still_reports_a_skip(tmp_path, monkeypatch, capsys):
+    stdin_for_a_real_session(tmp_path, monkeypatch)
+
+    def unreachable(*args):
+        raise urllib.error.URLError(TimeoutError("timed out"))  # nothing reached the server
+    monkeypatch.setattr(hook, "post", unreachable)
+    assert hook.main() == 0
+    assert "capture skipped" in capsys.readouterr().err

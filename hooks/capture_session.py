@@ -108,6 +108,11 @@ def run(stdin_text: str, env: dict) -> bool:
 def main() -> int:
     try:
         run(sys.stdin.read(), dict(os.environ))
+    except TimeoutError:
+        # urllib raises a bare TimeoutError only after the request was sent; the server finishes
+        # extraction on its own and still queues the proposals.
+        print("memory-core capture sent; the server is still extracting facts and will queue them",
+              file=sys.stderr)
     except Exception as exc:  # capture is best effort and must never fail the session
         print(f"memory-core capture skipped: {exc!r}", file=sys.stderr)
     return 0
