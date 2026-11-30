@@ -34,6 +34,20 @@ The hook uses only the standard library, scopes facts to `project:<repo folder>`
 }
 ```
 
+## Session-start nudge
+
+`hooks/session_context.py` is the other half of the loop. At session start it asks the server for the repo scope's context pack and pending inbox, then injects a few lines into the session: how many auto-captured facts wait for review, which facts have gone 30+ days without a check (with their ids, for `memory_verify`), and look-alike scopes when the repo's own scope is empty. It prints nothing when nothing needs action, gives up after 3 seconds, and always exits 0. Add it next to the capture hook:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      { "matcher": "startup|clear", "hooks": [ { "type": "command", "command": "python3 /path/to/memory-core/hooks/session_context.py", "timeout": 10 } ] }
+    ]
+  }
+}
+```
+
 ## Stack
 
 Python, FastAPI, MCP Python SDK (Streamable HTTP), SQLite with FTS5, httpx.
