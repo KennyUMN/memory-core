@@ -1062,6 +1062,7 @@ function barList(box, counts, emptyText) {
 function summary(e) {
   const q = e.query ? `“${clip(e.query, 140)}”` : "(empty query)";
   const d = e.detail || {};
+  if (e.type === "verify") return `${d.verified ? "Verified" : "Could not verify"} #${(e.result_ids || [])[0] ?? "?"}`;
   if (e.type === "forget") return `Retired #${(e.result_ids || [])[0] ?? "?"}${d.reason ? ": " + d.reason : ""}`;
   if (e.type === "remember") {
     const f = Array.isArray(d.facts) ? d.facts.length : d.facts ?? (e.result_ids || []).length;

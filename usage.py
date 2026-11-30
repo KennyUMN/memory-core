@@ -138,6 +138,11 @@ class LoggedDatabase(MemoryDatabase):
         self._log("forget", ids=[memory_id], detail={"reason": reason, "retired": ok})
         return ok
 
+    def verify(self, memory_id):
+        ok = super().verify(memory_id)
+        self._log("verify", ids=[memory_id], detail={"verified": ok})
+        return ok
+
     # ---- analytics -----------------------------------------------------
 
     def hit_map(self) -> Dict[int, Dict[str, Any]]:
@@ -162,7 +167,7 @@ class LoggedDatabase(MemoryDatabase):
             per_day = {}
             for i in range(days - 1, -1, -1):
                 day = (datetime.now(timezone.utc).date() - timedelta(days=i)).isoformat()
-                per_day[day] = {"day": day, "recall": 0, "remember": 0, "forget": 0}
+                per_day[day] = {"day": day, "recall": 0, "remember": 0, "forget": 0, "verify": 0}
             for r in conn.execute(
                     "SELECT substr(ts, 1, 10) d, type, COUNT(*) n FROM events WHERE ts >= ? GROUP BY d, type", (since,)):
                 bucket = "recall" if r["type"] in RECALL_TYPES else r["type"]

@@ -24,6 +24,7 @@ import skills
 MAX_FACTS, MAX_FACT_CHARS, MAX_K, MAX_QUERY_CHARS = 100, 20000, 50, 2000
 MAX_SOURCE_CHARS = 500
 PACK_EPISODES = 5
+PACK_TO_VERIFY = 3
 BACKFILL_INTERVAL = 60.0
 BACKFILL_BATCH_SIZE = 32
 DEFAULT_DELTA_LIMIT, MAX_DELTA_LIMIT = 50, 500
@@ -102,6 +103,7 @@ async def build_context_pack(scope: str, query: Optional[str], k: int) -> Dict[s
         "profile": await asyncio.to_thread(db.get_profile),
         "memories": memories,
         "recent_episodes": episodes,
+        "to_verify": await asyncio.to_thread(db.needs_check, scope, PACK_TO_VERIFY),
         "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope),
     }
 
@@ -291,6 +293,26 @@ def memory_forget(id: int, reason: str = "") -> Dict[str, Any]:
     return {"id": id, "retired": success, "reason": reason}
 
 @mcp.tool()
+def memory_verify(id: int, ok: bool = True, note: str = "") -> Dict[str, Any]:
+    """Record whether a memory still holds after you checked it against the code or system.
+    Call it on items from memory_context_pack's to_verify list, and whenever a recalled fact is confirmed or contradicted.
+
+    Args:
+        id: Memory ID you checked
+        ok: True if the fact is still correct (stamps verified_at); False retires it
+        note: What you checked, or what is true now when ok is False
+    """
+    return verify_memory(id, ok, note)
+
+
+def verify_memory(memory_id: int, ok: bool, note: str) -> Dict[str, Any]:
+    if ok:
+        return {"id": memory_id, "verified": db.verify(memory_id)}
+    reason = f"failed verification: {note}" if note else "failed verification"
+    return {"id": memory_id, "retired": db.forget(memory_id, reason), "reason": reason}
+
+
+@mcp.tool()
 async def memory_search_docs(
     query: str,
     project: Optional[str] = None,
@@ -390,6 +412,11 @@ class ProfileRequest(BaseModel):
 class ForgetRequest(BaseModel):
     id: int
     reason: str = ""
+
+class VerifyRequest(BaseModel):
+    id: int
+    ok: bool = True
+    note: Annotated[str, StringConstraints(max_length=MAX_SOURCE_CHARS)] = ""
 
 class SkillSourceRequest(BaseModel):
     url: Annotated[str, StringConstraints(max_length=300)]
@@ -513,6 +540,10 @@ def delta_api(since: str, scope: str = "all", limit: int = DEFAULT_DELTA_LIMIT,
 def forget_api(req: ForgetRequest, agent: str = Depends(verify_token)):
     res = db.forget(req.id, req.reason)
     return {"id": req.id, "retired": res}
+
+@app.post("/api/v1/verify")
+def verify_api(req: VerifyRequest, agent: str = Depends(verify_token)):
+    return verify_memory(req.id, req.ok, req.note)
 
 @app.get("/api/v1/browse")
 def browse_api(scope: Optional[str] = None, kind: Optional[str] = None, state: str = "active",

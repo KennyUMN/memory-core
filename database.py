@@ -2,7 +2,7 @@ import sqlite3
 import json
 import re
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
 from typing import List, Dict, Any, Iterator, Optional, Sequence, Tuple
 import array
@@ -14,6 +14,8 @@ DUPLICATE_THRESHOLD = 0.90
 # Bulk kinds (indexed skills, doc chunks) drown out facts in delta and context packs.
 BULK_KINDS = ("skill", "doc_chunk")
 SECONDS_PER_DAY = 86400
+# A memory nobody has saved or verified for this long is offered to agents for re-checking.
+STALE_DAYS = 30
 # Reciprocal Rank Fusion. Vector ranks weigh double: on a 36-query eval
 # (eval_recall.py) this raised MRR from 0.878 to 0.897 over equal weights.
 RRF_K = 60
@@ -526,6 +528,31 @@ class MemoryDatabase:
                 (now, reason, memory_id)
             )
             return cur.rowcount > 0
+
+    def verify(self, memory_id: int) -> bool:
+        """Stamp an active memory as confirmed true now; False if it is missing or retired."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._get_conn() as conn:
+            cur = conn.execute(
+                "UPDATE memories SET verified_at = ? WHERE id = ? AND valid_to IS NULL",
+                (now, memory_id)
+            )
+            return cur.rowcount > 0
+
+    def needs_check(self, scope: Optional[str] = None, limit: int = 3,
+                    stale_days: int = STALE_DAYS) -> List[Dict[str, Any]]:
+        """Active non-bulk memories not saved or verified for stale_days, longest-unchecked first."""
+        clause, params = scope_filter(scope)
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=stale_days)).isoformat()
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                f"SELECT id, kind, scope, content, valid_from, verified_at FROM memories "
+                f"WHERE valid_to IS NULL AND kind NOT IN ({','.join('?' * len(BULK_KINDS))}) AND {clause} "
+                f"AND COALESCE(verified_at, valid_from) < ? "
+                f"ORDER BY COALESCE(verified_at, valid_from) ASC LIMIT ?",
+                [*BULK_KINDS, *params, cutoff, limit],
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def newest_in_scope(self, scope: Optional[str] = None) -> Optional[str]:
         """Time of the newest active non-bulk memory visible from a scope, so callers can tell stale memory from fresh."""
