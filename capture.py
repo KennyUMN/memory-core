@@ -14,7 +14,8 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 import httpx
 
 from config import EXTRACT_API_KEY, EXTRACT_API_URL, EXTRACT_MODEL
-from database import DUPLICATE_THRESHOLD, cosine_similarity, redact_data, redact_secrets, vector_from_blob
+from database import (DUPLICATE_THRESHOLD, cosine_similarity, redact_data, redact_secrets, scope_filter,
+                      vector_from_blob)
 from embedder import EmbeddingError
 
 log = logging.getLogger("memory-core.capture")
@@ -210,6 +211,18 @@ def list_proposals(db, status: str = "pending", scope: Optional[str] = None,
             (*params, max(1, min(limit, MAX_LIST_LIMIT))),
         ).fetchall()
     return [_row(r) for r in rows]
+
+
+def inbox_summary(db, scope: Optional[str], limit: int = 3) -> Dict[str, Any]:
+    """Pending-proposal count and the newest few, visible from a scope the way recall sees memories."""
+    clause, params = scope_filter(scope)
+    with db._get_conn() as conn:
+        pending = conn.execute(
+            f"SELECT COUNT(*) FROM proposals WHERE status = 'pending' AND {clause}", params).fetchone()[0]
+        rows = conn.execute(
+            f"SELECT id, scope, content, created_at FROM proposals WHERE status = 'pending' AND {clause} "
+            "ORDER BY id DESC LIMIT ?", (*params, limit)).fetchall()
+    return {"pending": pending, "newest": [dict(r) for r in rows]}
 
 
 def add_proposals(db, scope: str, contents: List[str], source: Dict[str, Any],

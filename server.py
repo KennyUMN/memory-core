@@ -26,6 +26,7 @@ MAX_FACTS, MAX_FACT_CHARS, MAX_K, MAX_QUERY_CHARS = 100, 20000, 50, 2000
 MAX_SOURCE_CHARS = 500
 PACK_EPISODES = 5
 PACK_TO_VERIFY = 3
+PACK_INBOX = 3
 BACKFILL_INTERVAL = 60.0
 BACKFILL_BATCH_SIZE = 32
 DEFAULT_DELTA_LIMIT, MAX_DELTA_LIMIT = 50, 500
@@ -113,6 +114,7 @@ async def build_context_pack(scope: str, query: Optional[str], k: int) -> Dict[s
         "memories": memories,
         "recent_episodes": episodes,
         "to_verify": await asyncio.to_thread(db.needs_check, scope, PACK_TO_VERIFY),
+        "inbox": await asyncio.to_thread(capture.inbox_summary, db, scope, PACK_INBOX),
         "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope),
     }, scope)
 
@@ -369,6 +371,8 @@ async def memory_context_pack(
 ) -> Dict[str, Any]:
     """One-call session bundle: profile, top memories, and recent episodes for a scope.
     Call at session start and after context compaction instead of separate profile + recall calls.
+    to_verify lists facts unchecked for 30+ days (confirm or retire them with memory_verify);
+    inbox counts auto-captured facts waiting for the user's review (see memory_inbox).
 
     Args:
         scope: Target scope ('global', 'project:<name>', or 'all'); global memories are always included
@@ -376,6 +380,42 @@ async def memory_context_pack(
         k: Maximum memories to return (default 8)
     """
     return await build_context_pack(scope, query, k)
+
+@mcp.tool()
+async def memory_inbox(
+    action: Literal["list", "approve", "reject"] = "list",
+    id: Optional[int] = None,
+    content: Optional[str] = None,
+    scope: Optional[str] = None,
+    limit: int = capture.DEFAULT_LIST_LIMIT,
+) -> Dict[str, Any]:
+    """Review facts that auto-capture proposed from past sessions. They never reach recall until approved.
+    Show the pending facts to the user and let them decide. Approve or reject only what the user
+    confirmed in this conversation; never decide on your own judgment.
+
+    Args:
+        action: 'list' pending proposals (newest first), or 'approve' / 'reject' the proposal with this id
+        id: Proposal ID, required for approve and reject
+        content: Corrected wording to save instead of the proposal's own text (approve only)
+        scope: Exact scope to list, e.g. 'project:memory-core'; omit to list every scope
+        limit: Maximum proposals to list (default 50, max 200)
+    """
+    if action == "list":
+        items = await asyncio.to_thread(capture.list_proposals, db, "pending", scope, limit)
+        return {"items": items, "count": len(items)}
+    if id is None:
+        raise ToolError(f"{action} needs the proposal id")
+    if content is not None and len(content) > MAX_FACT_CHARS:
+        raise ToolError(f"content exceeds {MAX_FACT_CHARS} characters")
+    try:
+        if action == "reject":
+            return await capture.reject(db, id)
+        return await capture.approve(db, id, content, approval_saver(mcp_author(None)))
+    except capture.ProposalNotFound as exc:
+        raise ToolError(f"proposal #{id} not found") from exc
+    except (capture.ProposalConflict, ValueError) as exc:
+        raise ToolError(str(exc)) from exc
+
 
 @mcp.tool()
 def memory_delta(since: str, scope: str = "all", limit: int = DEFAULT_DELTA_LIMIT) -> Dict[str, Any]:
@@ -641,13 +681,18 @@ def proposals_api(status: Literal["pending", "approved", "rejected"] = "pending"
     return {"items": capture.list_proposals(db, status=status, scope=scope, limit=limit)}
 
 
+def approval_saver(agent: str) -> capture.SaveFacts:
+    """The save step for an approved proposal: the normal remember path, credited to the approving agent."""
+    async def save(facts: List[str], scope: str, source: Dict[str, Any]) -> Dict[str, Any]:
+        return await save_facts(facts, kind=capture.APPROVED_KIND, scope=scope, source=source, created_by=agent)
+    return save
+
+
 @app.post("/api/v1/proposals/{proposal_id}/approve")
 async def approve_proposal_api(proposal_id: int, req: Optional[ApproveRequest] = None,
                                agent: str = Depends(verify_token)):
-    async def save(facts: List[str], scope: str, source: Dict[str, Any]) -> Dict[str, Any]:
-        return await save_facts(facts, kind=capture.APPROVED_KIND, scope=scope, source=source, created_by=agent)
     try:
-        return await capture.approve(db, proposal_id, req.content if req else None, save)
+        return await capture.approve(db, proposal_id, req.content if req else None, approval_saver(agent))
     except PROPOSAL_ERRORS as exc:
         raise _proposal_error(exc)
 

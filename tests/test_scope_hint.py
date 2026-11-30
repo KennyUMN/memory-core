@@ -35,6 +35,7 @@ def test_similar_scopes_needs_four_characters_for_a_substring_match():
 @pytest.fixture
 def db(tmp_path, monkeypatch):
     real = LoggedDatabase(tmp_path / "hint.db")
+    server.capture.ensure_schema(real)
     real.remember(["BandarTracker listens on port 8501."], [None], scope="project:bandar-tracker")
     real.remember(["The homeserver is reachable over Tailscale."], [None], scope="global")
     monkeypatch.setattr(server, "db", real)

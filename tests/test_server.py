@@ -400,6 +400,7 @@ async def test_context_pack_query_excludes_bulk_kinds(tmp_path, monkeypatch):
     real.remember(["deploy the homeserver with docker compose"], [None], kind="fact")
     for i in range(5):
         real.remember([f"skill: deploy helper {i} docker homeserver"], [None], kind="skill", scope="skills-archive")
+    server.capture.ensure_schema(real)
     monkeypatch.setattr(server, "db", real)
 
     async def no_embedding(query):
