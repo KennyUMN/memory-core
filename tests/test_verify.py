@@ -66,7 +66,6 @@ async def test_mcp_verify_confirms_or_retires(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_context_pack_lists_facts_to_verify(tmp_path, monkeypatch):
     db = LoggedDatabase(tmp_path / "v.db")
-    server.capture.ensure_schema(db)
     monkeypatch.setattr(server, "db", db)
     stale = save(db, "stale fact")
     age(db, stale)

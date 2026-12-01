@@ -18,11 +18,6 @@ RERANK_API_URL = os.getenv("RERANK_API_URL", "https://openrouter.ai/api/v1/reran
 RERANK_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 RERANK_MODEL = os.getenv("RERANK_MODEL", "qwen/qwen3-reranker-8b")
 
-# Auto-capture fact extraction (OpenRouter chat completions); empty key turns /propose off
-EXTRACT_API_URL = os.getenv("EXTRACT_API_URL", "https://openrouter.ai/api/v1/chat/completions")
-EXTRACT_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
-EXTRACT_MODEL = os.getenv("EXTRACT_MODEL", "anthropic/claude-haiku-5.5")
-
 # Server Bindings
 HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8420"))
