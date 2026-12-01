@@ -7,6 +7,7 @@ from starlette.background import BackgroundTask
 from pathlib import Path
 import logging
 import re
+import time
 import httpx
 from pydantic import BaseModel, Field, StringConstraints
 from mcp.server.mcpserver import MCPServer
@@ -28,6 +29,10 @@ PACK_TO_VERIFY = 3
 BACKFILL_INTERVAL = 60.0
 BACKFILL_BATCH_SIZE = 32
 DEFAULT_DELTA_LIMIT, MAX_DELTA_LIMIT = 50, 500
+CONFLICT_HINT = (
+    "Similar active memories exist in this scope; if your new fact replaces or "
+    "contradicts one, call memory_forget(id, reason) on the outdated id."
+)
 
 # Initialize embedder & DB
 embedder = EmbedderClient()
@@ -94,22 +99,57 @@ def source_ref(source: Optional[str]) -> Optional[Dict[str, str]]:
     return {"ref": source.strip()[:MAX_SOURCE_CHARS]}
 
 
-async def build_context_pack(scope: str, query: Optional[str], k: int) -> Dict[str, Any]:
-    """Profile, recent episodes, and the top memories for a scope in one bounded call."""
+def with_conflict_hint(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Attach a retirement nudge only when same-scope conflict candidates surfaced."""
+    return {**payload, "conflict_hint": CONFLICT_HINT} if payload.get("conflict_candidates") else payload
+
+
+async def build_context_pack(scope: str, query: Optional[str], k: int,
+                             include_global: bool = True) -> Dict[str, Any]:
+    """Profile, open handoffs, recent episodes, and the top memories for a scope in one bounded call."""
+    start = time.perf_counter()
     k = max(1, min(k, MAX_K))
-    if query and query.strip():
-        query = redact_secrets(query[:MAX_QUERY_CHARS])
-        q_emb = await embed_query_or_none(query)
-        memories = await recall_ranked(query, q_emb, k, scope=scope, exclude_kinds=BULK_KINDS)
+    handoffs = await asyncio.to_thread(db.open_handoffs, scope)
+    handoff_ids = {h["id"] for h in handoffs}
+    has_query = bool(query and query.strip())
+    if has_query:
+        clean_q = redact_secrets(query[:MAX_QUERY_CHARS])
+        q_emb = await embed_query_or_none(clean_q)
+        raw_memories = await recall_ranked(
+            clean_q, q_emb, min(MAX_K, k + len(handoffs)),
+            scope=scope, exclude_kinds=BULK_KINDS, include_global=include_global,
+        )
+        recalled_ids = {m["id"] for m in raw_memories}
+        memories = [m for m in raw_memories if m["id"] not in handoff_ids][:k]
+        pack_ids = [h["id"] for h in handoffs if h["id"] not in recalled_ids]
+        served = sum(len(h["content"]) for h in handoffs if h["id"] not in recalled_ids)
     else:
-        memories = await asyncio.to_thread(db.recent, scope, None, k)
-    episodes = await asyncio.to_thread(db.recent, scope, ["episode"], PACK_EPISODES)
+        raw_memories = await asyncio.to_thread(db.recent, scope, None, k + len(handoffs), include_global)
+        memories = [m for m in raw_memories if m["id"] not in handoff_ids][:k]
+        pack_ids = [h["id"] for h in handoffs] + [m["id"] for m in memories]
+        served = sum(len(h["content"]) for h in handoffs) + sum(len(m["content"]) for m in memories)
+
+    episodes = await asyncio.to_thread(db.recent, scope, ["episode"], PACK_EPISODES, include_global)
+    to_verify = await asyncio.to_thread(db.needs_check, scope, PACK_TO_VERIFY)
+    log_pack = getattr(db, "log_context_pack", None)
+    if log_pack is not None and pack_ids:
+        await asyncio.to_thread(
+            log_pack,
+            scope=scope,
+            k=k,
+            ids=pack_ids,
+            served_chars=served,
+            latency_ms=(time.perf_counter() - start) * 1000,
+            open_handoffs=len(handoffs),
+            to_verify=len(to_verify),
+        )
     return await with_scope_hint({
         "scope": scope,
         "profile": await asyncio.to_thread(db.get_profile),
+        "open_handoffs": handoffs,
         "memories": memories,
         "recent_episodes": episodes,
-        "to_verify": await asyncio.to_thread(db.needs_check, scope, PACK_TO_VERIFY),
+        "to_verify": to_verify,
         "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope),
     }, scope)
 
@@ -208,9 +248,10 @@ async def memory_recall(
     k: int = 8,
     include_superseded: bool = False
 ) -> Dict[str, Any]:
-    """Recall relevant facts, episodes, procedures, or document chunks.
+    """Recall relevant facts, episodes, procedures, handoffs, or document chunks.
     Performs hybrid BM25 + Vector search fused with Reciprocal Rank Fusion (RRF),
     then reorders the top candidates with a cross-encoder reranker when one is configured.
+    Skips bulk kinds ('skill', 'doc_chunk') unless kinds names them or scope is 'skills-archive'.
     Each result carries age_days; newest_in_scope shows how fresh this scope's memory is.
     When the scope holds no memories of its own, scope_hint names look-alike scopes to retry with.
 
@@ -246,12 +287,13 @@ async def memory_remember(
     agent_id: Optional[str] = None,
     source: Optional[str] = None
 ) -> Dict[str, Any]:
-    """Remember one or more atomic, standalone facts or procedures.
+    """Remember one or more atomic, standalone facts, handoffs, or procedures.
     Duplicates at similarity >= 0.90 in the same scope are skipped (not inserted) and reported. Redacts secrets automatically.
+    Returns conflict_candidates when active memories in the same scope score 0.62-0.89 similarity so outdated facts can be retired.
     
     Args:
         facts: List of short standalone sentences (one fact per string)
-        kind: Kind of memory ('fact', 'procedure', 'episode', 'core')
+        kind: Kind of memory ('fact', 'handoff', 'procedure', 'episode', 'core')
         scope: Context scope ('global', 'project:<name>', etc.)
         supersedes: Optional ID of an older fact being replaced
         tags: Optional category tags
@@ -259,7 +301,7 @@ async def memory_remember(
         source: Where the fact came from (URL, file path, commit, or "user said"), kept as provenance
     """
     if not facts:
-        return {"saved_ids": [], "near_duplicates": [], "count": 0}
+        return {"saved_ids": [], "near_duplicates": [], "conflict_candidates": [], "count": 0}
     too_long = [i for i, f in enumerate(facts[:MAX_FACTS]) if len(f) > MAX_FACT_CHARS]
     if too_long:
         raise ToolError(f"facts {too_long} exceed {MAX_FACT_CHARS} characters; split them into atomic facts")
@@ -286,7 +328,7 @@ async def memory_remember(
     )
     if embedding_failed:
         res["embedding_pending"] = True
-    return res
+    return with_conflict_hint(res)
 
 @mcp.tool()
 def memory_forget(id: int, reason: str = "") -> Dict[str, Any]:
@@ -362,18 +404,21 @@ def memory_timeline(scope: str = "global", since: Optional[str] = None) -> List[
 async def memory_context_pack(
     scope: str = "global",
     query: Optional[str] = None,
-    k: int = 8
+    k: int = 8,
+    include_global: bool = True,
 ) -> Dict[str, Any]:
-    """One-call session bundle: profile, top memories, and recent episodes for a scope.
+    """One-call session bundle: profile, open_handoffs, top memories, and recent episodes for a scope.
     Call at session start and after context compaction instead of separate profile + recall calls.
+    open_handoffs pins active kind='handoff' items for the scope; retire resolved ones with memory_forget.
     to_verify lists facts unchecked for 30+ days (confirm or retire them with memory_verify).
 
     Args:
-        scope: Target scope ('global', 'project:<name>', or 'all'); global memories are always included
+        scope: Target scope ('global', 'project:<name>', or 'all')
         query: Optional task description; ranks memories by relevance instead of recency
-        k: Maximum memories to return (default 8)
+        k: Maximum memories to return alongside open_handoffs (default 8)
+        include_global: Include 'global' memories alongside a project scope (default True)
     """
-    return await build_context_pack(scope, query, k)
+    return await build_context_pack(scope, query, k, include_global=include_global)
 
 @mcp.tool()
 def memory_delta(since: str, scope: str = "all", limit: int = DEFAULT_DELTA_LIMIT) -> Dict[str, Any]:
@@ -412,6 +457,7 @@ class ContextPackRequest(BaseModel):
     scope: str = "global"
     query: Optional[Annotated[str, StringConstraints(max_length=MAX_QUERY_CHARS)]] = None
     k: int = Field(8, ge=1, le=MAX_K)
+    include_global: bool = True
 
 class ProfileRequest(BaseModel):
     key: str
@@ -521,7 +567,7 @@ async def save_facts(facts: List[str], *, kind: str, scope: str, source: Optiona
     )
     if embedding_failed:
         res["embedding_pending"] = True
-    return res
+    return with_conflict_hint(res)
 
 
 @app.post("/api/v1/remember")
@@ -542,7 +588,7 @@ async def recall_api(req: RecallRequest, agent: str = Depends(verify_token)):
 
 @app.post("/api/v1/context-pack")
 async def context_pack_api(req: ContextPackRequest, agent: str = Depends(verify_token)):
-    return await build_context_pack(req.scope, req.query, req.k)
+    return await build_context_pack(req.scope, req.query, req.k, include_global=req.include_global)
 
 
 @app.get("/api/v1/delta")

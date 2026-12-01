@@ -11,9 +11,27 @@ import math
 from config import DB_PATH
 
 DUPLICATE_THRESHOLD = 0.90
+CONFLICT_THRESHOLD = 0.62
+MAX_CONFLICT_CANDIDATES = 3
 
-# Bulk kinds (indexed skills, doc chunks) drown out facts in delta and context packs.
+# Bulk kinds (indexed skills, doc chunks) drown out facts in recall, delta, and context packs.
 BULK_KINDS = ("skill", "doc_chunk")
+HANDOFF_KIND = "handoff"
+MAX_OPEN_HANDOFFS = 10
+SKILLS_SCOPE = "skills-archive"
+
+
+def recall_excluded_kinds(
+    scope: Optional[str],
+    kinds: Optional[Sequence[str]],
+    exclude_kinds: Optional[Sequence[str]],
+) -> Sequence[str]:
+    """Bulk kinds stay out of recall unless requested explicitly by kinds or scope."""
+    if exclude_kinds is not None:
+        return exclude_kinds
+    if kinds or scope == SKILLS_SCOPE:
+        return ()
+    return BULK_KINDS
 SECONDS_PER_DAY = 86400
 # A memory nobody has saved or verified for this long is offered to agents for re-checking.
 STALE_DAYS = 30
@@ -317,6 +335,7 @@ class MemoryDatabase:
         near_duplicates = []
         skipped = []
         pending_embedding_ids = []
+        conflict_by_id: Dict[int, Dict[str, Any]] = {}
 
         superseded = False
 
@@ -334,18 +353,23 @@ class MemoryDatabase:
                         "recall again and supersede the current fact"
                     )
 
-            # Pre-load active memory embeddings in same scope for near-duplicate check.
-            # Rows with NULL embedding are ignored by the dedup scan, and so is the row being
-            # superseded, since its replacement is expected to be similar to it.
+            # Pre-load active memory embeddings in same scope for near-duplicate and conflict checks.
+            # Rows with NULL embedding, bulk kinds (for non-bulk writes), and the superseded row are excluded.
+            if kind in BULK_KINDS:
+                kind_clause, kind_params = "AND kind = ?", (kind,)
+            else:
+                kind_clause = f"AND kind NOT IN ({','.join('?' * len(BULK_KINDS))})"
+                kind_params = BULK_KINDS
             active_rows = conn.execute(
-                "SELECT id, content, embedding FROM memories "
-                "WHERE scope = ? AND valid_to IS NULL AND embedding IS NOT NULL AND id IS NOT ?",
-                (scope, supersedes)
+                f"SELECT id, content, embedding FROM memories "
+                f"WHERE scope = ? AND valid_to IS NULL AND embedding IS NOT NULL AND id IS NOT ? {kind_clause}",
+                (scope, supersedes, *kind_params)
             ).fetchall()
 
             existing_ids = [r["id"] for r in active_rows]
             existing_contents = [r["content"] for r in active_rows]
             existing_vectors = [vector_from_blob(r["embedding"]) for r in active_rows]
+            preexisting_count = len(existing_ids)
 
             emb_list = list(embeddings) + [None] * max(0, len(facts) - len(embeddings))
 
@@ -371,6 +395,7 @@ class MemoryDatabase:
                 # Check near-duplicates if there are existing vectors
                 is_duplicate = False
                 top_match = None
+                sims: List[float] = []
 
                 if existing_vectors:
                     sims = [cosine_similarity(v, emb_vec) for v in existing_vectors]
@@ -406,6 +431,21 @@ class MemoryDatabase:
                 new_id = cur.lastrowid
                 saved_ids.append(new_id)
 
+                if kind not in BULK_KINDS and sims:
+                    for idx in range(min(preexisting_count, len(sims))):
+                        sim = sims[idx]
+                        if CONFLICT_THRESHOLD <= sim < duplicate_threshold:
+                            eid = existing_ids[idx]
+                            prev = conflict_by_id.get(eid)
+                            if prev is None or sim > prev["similarity"]:
+                                conflict_by_id[eid] = {
+                                    "existing_id": eid,
+                                    "existing_content": existing_contents[idx],
+                                    "similarity": round(float(sim), 4),
+                                    "new_id": new_id,
+                                    "new_fact": clean_content,
+                                }
+
                 # Add to existing records for subsequent batch items
                 existing_ids.append(new_id)
                 existing_contents.append(clean_content)
@@ -423,9 +463,14 @@ class MemoryDatabase:
                 )
                 superseded = True
 
+        conflict_candidates = sorted(
+            conflict_by_id.values(), key=lambda c: (-c["similarity"], c["existing_id"])
+        )[:MAX_CONFLICT_CANDIDATES]
+
         return {
             "saved_ids": saved_ids,
             "near_duplicates": near_duplicates,
+            "conflict_candidates": conflict_candidates,
             "skipped": skipped,
             "count": len(saved_ids),
             "pending_embedding_ids": pending_embedding_ids,
@@ -440,7 +485,8 @@ class MemoryDatabase:
         kinds: Optional[List[str]] = None,
         k: int = 8,
         include_superseded: bool = False,
-        exclude_kinds: Optional[Sequence[str]] = None
+        exclude_kinds: Optional[Sequence[str]] = None,
+        include_global: bool = True,
     ) -> List[Dict[str, Any]]:
         with self._get_conn() as conn:
             where_clauses = []
@@ -448,20 +494,21 @@ class MemoryDatabase:
 
             if not include_superseded:
                 where_clauses.append("valid_to IS NULL")
+            excluded = recall_excluded_kinds(scope, kinds, exclude_kinds)
             if kinds:
                 placeholders = ",".join("?" * len(kinds))
                 where_clauses.append(f"kind IN ({placeholders})")
                 params.extend(kinds)
-            if exclude_kinds:
-                where_clauses.append(f"kind NOT IN ({','.join('?' * len(exclude_kinds))})")
-                params.extend(exclude_kinds)
+            if excluded:
+                where_clauses.append(f"kind NOT IN ({','.join('?' * len(excluded))})")
+                params.extend(excluded)
 
             # Scope filtering:
             # scope=None or "all" applies no scope filter (searches across all scopes).
-            # When scope is set, "global" memories are always included alongside the target scope.
+            # When scope is set and include_global is True, "global" memories are included alongside the target scope.
             if scope and scope != "all":
-                if scope == "global":
-                    allowed_scopes = ["global"]
+                if scope == "global" or not include_global:
+                    allowed_scopes = [scope]
                 else:
                     allowed_scopes = ["global", scope]
                 placeholders = ",".join("?" * len(allowed_scopes))
@@ -643,18 +690,40 @@ class MemoryDatabase:
             "has_more_retired": len(retired) > limit,
         }
 
-    def recent(self, scope: Optional[str] = None, kinds: Optional[List[str]] = None, limit: int = 8) -> List[Dict[str, Any]]:
-        """Newest active memories visible from a scope, skipping bulk kinds unless kinds names them."""
-        clause, params = scope_filter(scope)
+    def open_handoffs(self, scope: Optional[str] = None, limit: int = MAX_OPEN_HANDOFFS) -> List[Dict[str, Any]]:
+        """Active handoff items for a scope (exact scope match unless scope is None/'all'), newest first."""
+        if not scope or scope == "all":
+            clause, params = "1=1", []
+        else:
+            clause, params = "scope = ?", [scope]
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                f"SELECT id, kind, scope, content, source, created_by, valid_from FROM memories "
+                f"WHERE valid_to IS NULL AND kind = ? AND {clause} ORDER BY valid_from DESC, id DESC LIMIT ?",
+                [HANDOFF_KIND, *params, limit],
+            ).fetchall()
+        return [{**dict(r), "source": json.loads(r["source"] or "{}")} for r in rows]
+
+    def recent(self, scope: Optional[str] = None, kinds: Optional[List[str]] = None, limit: int = 8,
+               include_global: bool = True) -> List[Dict[str, Any]]:
+        """Newest active memories visible from a scope, prioritizing target-scope items before global."""
+        if not include_global and scope and scope != "all":
+            clause, params = "scope = ?", [scope]
+        else:
+            clause, params = scope_filter(scope)
         if kinds:
             kind_sql, kind_params = f"kind IN ({','.join('?' * len(kinds))})", list(kinds)
         else:
             kind_sql, kind_params = f"kind NOT IN ({','.join('?' * len(BULK_KINDS))})", list(BULK_KINDS)
+        if include_global and scope and scope not in ("all", "global"):
+            order_sql, order_params = "(scope != ?) ASC, valid_from DESC, id DESC", [scope]
+        else:
+            order_sql, order_params = "valid_from DESC, id DESC", []
         with self._get_conn() as conn:
             rows = conn.execute(
                 f"SELECT id, kind, scope, content, created_by, valid_from FROM memories "
-                f"WHERE valid_to IS NULL AND {kind_sql} AND {clause} ORDER BY valid_from DESC LIMIT ?",
-                [*kind_params, *params, limit],
+                f"WHERE valid_to IS NULL AND {kind_sql} AND {clause} ORDER BY {order_sql} LIMIT ?",
+                [*kind_params, *params, *order_params, limit],
             ).fetchall()
         return [dict(r) for r in rows]
 

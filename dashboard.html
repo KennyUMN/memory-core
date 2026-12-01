@@ -269,9 +269,9 @@ main { grid-area: main; min-width: 0; max-width: 76rem; padding: var(--sp-6) var
   display: inline-block; justify-self: start; padding: 4px 6px 3px; border: 1.5px solid currentColor; border-radius: 2px;
   font: 600 0.6875rem/1 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; white-space: nowrap;
 }
-.t-recall { color: var(--ink-2); }
-.t-search_docs { color: var(--sea); }
-.t-remember { color: var(--ochre); }
+.t-recall, .t-context_pack { color: var(--ink-2); }
+.t-search_docs, .t-verify { color: var(--sea); }
+.t-remember, .t-handoff { color: var(--ochre); }
 .t-forget, .t-retired { color: var(--stamp); }
 .t-held { color: var(--ink-2); }
 .t-other { color: var(--ink-3); }
@@ -713,8 +713,10 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
         <div class="seg" role="group" aria-label="Event type" id="typeSeg">
           <button type="button" data-type="" aria-pressed="true">All</button>
           <button type="button" data-type="recall" aria-pressed="false">Recall</button>
+          <button type="button" data-type="context_pack" aria-pressed="false">Pack</button>
           <button type="button" data-type="search_docs" aria-pressed="false">Docs</button>
           <button type="button" data-type="remember" aria-pressed="false">Remember</button>
+          <button type="button" data-type="verify" aria-pressed="false">Verify</button>
           <button type="button" data-type="forget" aria-pressed="false">Forget</button>
         </div>
         <label class="sr" for="fAgent">Agent</label>
@@ -782,7 +784,7 @@ const $ = (id) => document.getElementById(id);
 const SVGNS = "http://www.w3.org/2000/svg";
 const VIEWS = ["ledger", "stacks", "chronicle", "recall", "log", "skills"];
 const TITLES = { ledger: "Ledger", stacks: "Stacks", chronicle: "Chronicle", recall: "Recall", log: "Log", skills: "Skills" };
-const TYPES = { recall: "recall", search_docs: "docs", remember: "remember", forget: "forget" };
+const TYPES = { recall: "recall", context_pack: "pack", search_docs: "docs", remember: "remember", verify: "verify", forget: "forget" };
 const PAGE = 30, EV_PAGE = 40, LATEST_N = 6, AUTO_MS = 15000, CORPUS_CAP = 2000, ALIKE_MIN = 0.6, ALIKE_MAX_ITEMS = 600;
 
 const store = {
@@ -1064,6 +1066,7 @@ function barList(box, counts, emptyText) {
 function summary(e) {
   const q = e.query ? `“${clip(e.query, 140)}”` : "(empty query)";
   const d = e.detail || {};
+  if (e.type === "context_pack") return `Delivered ${fmtN(e.n_results ?? 0)} ${plural(e.n_results, "card", "cards")} for ${e.scope || "global"}`;
   if (e.type === "verify") return `${d.verified ? "Verified" : "Could not verify"} #${(e.result_ids || [])[0] ?? "?"}`;
   if (e.type === "forget") return `Retired #${(e.result_ids || [])[0] ?? "?"}${d.reason ? ": " + d.reason : ""}`;
   if (e.type === "remember") {
@@ -1088,7 +1091,7 @@ const TOPO = {
   BURST_MS: 1800, FIT_PAD: 40, FIT_SIDE: 70, FIT_HUD: 96, FIT_EASE: 0.08, FRESH_MS: 10 * 60e3, ORBIT_RAD_PER_MS: 0.00004, MIN_K: 0.15, MAX_K: 4, ZOOM_STEP: 1.25,
   REPULSE: 26, REPULSE_RANGE2: 160 ** 2, NEAR2: 64, GRAVITY: 0.03, DAMPING: 0.58, MAX_V: 5, ALPHA_DECAY: 0.985, ALPHA_MIN: 0.003, CLICK_PX: 4,
 };
-const TOPO_TINT = { recall: "--stamp", search_docs: "--sea", remember: "--ochre", forget: "--ink-3" };
+const TOPO_TINT = { recall: "--stamp", context_pack: "--stamp", search_docs: "--sea", verify: "--moss", remember: "--ochre", forget: "--ink-3" };
 const SCOPE_TINTS = ["--stamp", "--ochre", "--sea", "--moss", "--plum", "--ink-3"];
 const LINK = { core: [110, 0.3], group: [62, 0.3], member: [24, 0.35], trace: [150, 0.004], idle: [230, 0.01] };
 const CHARGE = { core: 6, scope: 40, group: 3, mem: 1, agent: 10 };
@@ -1543,17 +1546,18 @@ function renderStacks(page, corpus) {
 function heatPct(hits, maxHits) { return hits ? Math.round(30 + (70 * hits) / maxHits) + "%" : "0%"; }
 
 function card(m, maxHits) {
-  const retired = !!m.valid_to, hits = m.hits || 0;
+  const retired = !!m.valid_to, hits = m.hits || 0, openHandoff = !retired && m.kind === "handoff";
   const art = h("article", { class: "card" + (retired ? " is-retired" : "") + (!retired && !hits ? " is-dormant" : "") },
     retired ? h("span", { class: "retired-stamp" }, "Retired " + fmtDay(m.valid_to)) : null,
     h("p", { class: "card-text" }, m.content),
     h("div", { class: "card-meta" },
       h("button", { class: "card-open", type: "button", "data-k": "m-" + m.id, "aria-label": `Open memory #${m.id}`, onclick: (e) => openMemory(m.id, e.currentTarget) }, "#" + m.id),
-      h("span", null, m.kind),
+      openHandoff ? stamp("handoff", "handoff") : h("span", null, m.kind),
       h("span", null, "by " + m.created_by),
       h("span", null, "written ", timeEl(m.valid_from)),
       h("span", { class: "heat" }, hits ? `returned ${hits}×` : "never returned"),
-      (m.tags || []).map((t) => h("span", null, "#" + t))));
+      (m.tags || []).map((t) => h("span", null, "#" + t)),
+      openHandoff ? h("button", { class: "btn small", type: "button", onclick: () => retireCard(m) }, "Resolve") : null));
   art.style.setProperty("--heat", heatPct(hits, maxHits));
   return art;
 }
@@ -1868,7 +1872,7 @@ function renderLog(data) {
 
 function logEntry(e) {
   const open = S.expanded.has(e.id), did = "evd-" + e.id;
-  const isQuery = e.type === "recall" || e.type === "search_docs";
+  const isQuery = e.type === "recall" || e.type === "search_docs" || e.type === "context_pack";
   const detail = h("div", { class: "ev-detail", id: did, hidden: !open }, logDetail(e));
   const row = h("button", { class: "ev-row", type: "button", "data-k": "e-" + e.id, "aria-expanded": String(open), "aria-controls": did },
     h("span", { class: "ev-time" }, h("time", { datetime: e.ts, title: fmtAbs(e.ts) }, fmtClock(e.ts))),
@@ -1889,6 +1893,7 @@ function logDetail(e) {
   const kv = [["scope", e.scope], ["query", e.query]];
   if (e.type === "recall" || e.type === "search_docs") kv.push(["k", e.k], ["results", e.n_results], ["best score", fmtScore(e.top_score)],
     ["served chars", fmtN(e.served_chars)], ["baseline chars", fmtN(e.baseline_chars)], ["search time", fmtMs(e.latency_ms)]);
+  else if (e.type === "context_pack") kv.push(["k", e.k], ["results", e.n_results], ["served chars", fmtN(e.served_chars)], ["pack time", fmtMs(e.latency_ms)]);
   kv.push(["when", fmtAbs(e.ts)], ["source", e.source]);
   const ids = e.result_ids || [];
   const extra = e.detail && Object.keys(e.detail).length ? h("pre", { class: "json" }, JSON.stringify(e.detail, null, 2)) : null;
@@ -1919,6 +1924,22 @@ async function openMemory(id, opener) {
   }
 }
 
+async function retireCard(m) {
+  const isHandoff = m.kind === "handoff";
+  const reason = prompt(isHandoff ? `Resolve handoff #${m.id} — optional note:` : `Retire memory #${m.id} — reason:`, isHandoff ? "handoff resolved" : "");
+  if (reason === null) return;
+  try {
+    const r = await apiSend("POST", "/api/v1/forget", { id: m.id, reason: reason.trim() });
+    if (!r.retired) throw new Error(`#${m.id} was already retired`);
+    const now = new Date().toISOString();
+    if (S.corpus) S.corpus = { ...S.corpus, items: S.corpus.items.map((x) => (x.id === m.id ? { ...x, valid_to: now, retired_reason: reason.trim() } : x)) };
+    if (!$("drawer").hidden && $("drawer").dataset.id === String(m.id)) await openMemory(m.id, S.opener);
+    load();
+  } catch (err) {
+    alert(`Could not retire #${m.id}: ${err.message}`);
+  }
+}
+
 function drawerBody(m) {
   const retired = !!m.valid_to, hits = m.hits || 0, events = m.events || [];
   const life = h("ol", { class: "life" },
@@ -1927,19 +1948,21 @@ function drawerBody(m) {
       hits ? h("span", null, "last ", timeEl(m.last_recalled)) : null),
     retired ? h("li", { class: "end" }, h("b", null, "Retired"), h("span", null, fmtAbs(m.valid_to)))
       : h("li", null, h("b", null, "Still held"), h("span", null, "valid since ", timeEl(m.valid_from))));
-  const fields = [["kind", m.kind], ["scope", m.scope], ["tags", (m.tags || []).map((t) => "#" + t).join(" ") || "none"], ["verified", m.verified_at ? fmtAbs(m.verified_at) : null]];
+  const fields = [["kind", m.kind], ["scope", m.scope], ["tags", (m.tags || []).map((t) => "#" + t).join(" ") || "none"],
+    ["verified", m.verified_at ? fmtAbs(m.verified_at) : null], ["retired reason", m.retired_reason || null]];
   const src = m.source && typeof m.source === "object" && Object.keys(m.source).length ? JSON.stringify(m.source, null, 2) : null;
   const hist = events.length
     ? h("ol", { class: "plain hist" }, events.map((e) => {
       const sc = S.scores.get(e.id);
       return h("li", null, timeEl(e.ts),
-        h("span", null, h("span", { class: "q" }, e.query ? `“${e.query}”` : "(empty query)"), " ",
+        h("span", null, h("span", { class: "q" }, e.query ? `“${e.query}”` : "(session pack)"), " ",
           h("span", { class: "who" }, `${e.agent} · ${TYPES[e.type] || e.type}`),
           sc != null && sc < S.confSim ? h("span", { class: "weak" }, ` · weak match ${fmtScore(sc)}`) : null));
     }))
     : emptyP("No recall has returned this memory yet.");
   return [
-    h("div", { class: "d-state" }, stamp(retired ? "retired" : "held", retired ? "retired" : "held"), h("span", null, `${m.kind} · ${m.scope}`)),
+    h("div", { class: "d-state" }, stamp(retired ? "retired" : "held", retired ? "retired" : "held"), h("span", null, `${m.kind} · ${m.scope}`),
+      !retired ? h("button", { class: "btn small", type: "button", style: "margin-left:auto", onclick: () => retireCard(m) }, m.kind === "handoff" ? "Resolve handoff" : "Retire card") : null),
     h("blockquote", { class: "d-text" + (retired ? " is-retired" : "") }, m.content),
     life,
     h("dl", { class: "kv" }, fields.filter(([, v]) => v).map(([k, v]) => [h("dt", null, k), h("dd", null, v)])),

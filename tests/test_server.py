@@ -85,6 +85,7 @@ class FakeDatabase:
         return {
             "saved_ids": saved_ids,
             "near_duplicates": [],
+            "conflict_candidates": [],
             "skipped": [],
             "count": len(saved_ids),
             "pending_embedding_ids": pending_ids,
@@ -97,7 +98,8 @@ class FakeDatabase:
         scope: str = "global",
         kinds: Optional[List[str]] = None,
         k: int = 8,
-        include_superseded: bool = False
+        include_superseded: bool = False,
+        exclude_kinds: Optional[Tuple[str, ...]] = None,
     ) -> List[Dict[str, Any]]:
         self.recall_calls.append({
             "query": query,
@@ -105,6 +107,7 @@ class FakeDatabase:
             "scope": scope,
             "kinds": kinds,
             "k": k,
+            "exclude_kinds": exclude_kinds,
             "current_agent": current_agent.get(),
             "current_source": current_source.get(),
         })
@@ -407,3 +410,86 @@ async def test_context_pack_query_excludes_bulk_kinds(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "embed_query_or_none", no_embedding)
     pack = await server.build_context_pack("all", "deploy docker homeserver", 8)
     assert [m["kind"] for m in pack["memories"]] == ["fact"]
+
+
+async def test_recall_mcp_and_rest_isolate_bulk_kinds_unless_requested(tmp_path, monkeypatch):
+    real = database.MemoryDatabase(tmp_path / "recall_bulk.db")
+    real.remember(["nextjs frontend conventions"], [None], scope="project:web", kind="fact")
+    real.remember(["skill: frontend-design | nextjs frontend conventions"], [None], scope="skills-archive", kind="skill")
+    monkeypatch.setattr(server, "db", real)
+    monkeypatch.setattr(server.reranker, "api_key", "")
+
+    async def no_embedding(query):
+        return None
+    monkeypatch.setattr(server, "embed_query_or_none", no_embedding)
+
+    mcp_res = await memory_recall(query="nextjs frontend", scope="all", k=8)
+    assert [r["kind"] for r in mcp_res["results"]] == ["fact"]
+
+    mcp_skills = await memory_recall(query="nextjs frontend", scope="skills-archive", k=8)
+    assert [r["kind"] for r in mcp_skills["results"]] == ["skill"]
+
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        rest_all = (await client.post("/api/v1/recall", json={"query": "nextjs frontend", "scope": "all"}, headers=AUTH_HEADER)).json()
+        rest_kind = (await client.post("/api/v1/recall", json={"query": "nextjs frontend", "scope": "all", "kinds": ["skill"]}, headers=AUTH_HEADER)).json()
+    assert [r["kind"] for r in rest_all["results"]] == ["fact"]
+    assert [r["kind"] for r in rest_kind["results"]] == ["skill"]
+
+
+async def test_remember_surfaces_conflict_hint_when_conflict_candidates_exist(tmp_path, monkeypatch):
+    from tests.test_database import make_embedding, make_near_embedding
+    real = database.MemoryDatabase(tmp_path / "conflict_srv.db")
+    base = make_embedding(88)
+    old_id = real.remember(["API listens on port 8000."], [base], scope="project:api")["saved_ids"][0]
+    monkeypatch.setattr(server, "db", real)
+
+    v_new = make_near_embedding(base, target_sim=0.75, seed=89)
+    async def mock_embed(texts):
+        return [v_new for _ in texts]
+    monkeypatch.setattr(server.embedder, "embed_passages", mock_embed)
+
+    mcp_res = await memory_remember(facts=["API listens on port 8420."], scope="project:api")
+    assert [c["existing_id"] for c in mcp_res["conflict_candidates"]] == [old_id]
+    assert "memory_forget" in mcp_res["conflict_hint"]
+
+    # Clean write in empty scope omits conflict_hint to save tokens.
+    clean_res = await memory_remember(facts=["Fresh unrelated fact."], scope="project:fresh")
+    assert clean_res["conflict_candidates"] == []
+    assert "conflict_hint" not in clean_res
+
+
+async def test_context_pack_pins_open_handoffs_supports_repo_only_and_logs_hits(tmp_path, monkeypatch):
+    from usage import LoggedDatabase
+    real = LoggedDatabase(tmp_path / "pack_handoffs.db")
+    g_id = real.remember(["Global Tailscale IP is 100.69.70.66."], [None], scope="global", kind="fact")["saved_ids"][0]
+    f_id = real.remember(["App runs on port 9000."], [None], scope="project:svc", kind="fact")["saved_ids"][0]
+    h_id = real.remember(["OPEN: wire retry backoff on webhook."], [None], scope="project:svc", kind="handoff")["saved_ids"][0]
+    monkeypatch.setattr(server, "db", real)
+
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/api/v1/context-pack",
+            json={"scope": "project:svc", "k": 5, "include_global": False},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        pack = resp.json()
+        assert [h["id"] for h in pack["open_handoffs"]] == [h_id]
+        # Handoff is not duplicated inside memories, and global is omitted when include_global=False.
+        assert [m["id"] for m in pack["memories"]] == [f_id]
+        assert g_id not in {m["id"] for m in pack["memories"]}
+
+        # Empty scope with include_global=False logs no noisy context_pack event.
+        empty = (await client.post(
+            "/api/v1/context-pack",
+            json={"scope": "project:empty", "k": 5, "include_global": False},
+            headers=AUTH_HEADER,
+        )).json()
+        assert empty["open_handoffs"] == [] and empty["memories"] == []
+
+    hits = real.hit_map()
+    assert hits[h_id]["hits"] == 1 and hits[f_id]["hits"] == 1
+    assert g_id not in hits
+    assert real.events(type_="context_pack")["total"] == 1

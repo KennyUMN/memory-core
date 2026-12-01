@@ -628,3 +628,98 @@ def test_bm25_recall_respects_scope_kind_and_retired_filters(tmp_path):
 
     skills = db.recall("zebra", None, scope="all", k=10, kinds=["skill"])
     assert [r["content"] for r in skills] == ["zebra skill note"]
+
+
+def test_recall_isolates_bulk_kinds_by_default_and_fixes_baseline_tokens(tmp_path):
+    """Default recall and token baseline skip skill/doc_chunk unless kinds or skills-archive requests them."""
+    db = LoggedDatabase(tmp_path / "test_bulk_isolation.db")
+    v = make_embedding(77)
+    v_doc = make_near_embedding(v, target_sim=0.80, seed=78)
+    db.remember(["deploy fact on homeserver"], [v], scope="project:ops", kind="fact")
+    db.remember(["skill: deploy-helper | deploy homeserver"], [v], scope="skills-archive", kind="skill")
+    db.remember(["doc chunk about deploy homeserver"], [v_doc], scope="project:ops", kind="doc_chunk")
+
+    # Default scope="all" and project scope exclude bulk kinds in both hybrid and BM25-only modes.
+    all_hits = db.recall("deploy homeserver", v, scope="all", k=10)
+    assert [r["kind"] for r in all_hits] == ["fact"]
+    proj_hits = db.recall("deploy homeserver", None, scope="project:ops", k=10)
+    assert [r["kind"] for r in proj_hits] == ["fact"]
+
+    # Baseline chars logged for default scope="all" recall only count the non-bulk fact.
+    ev = db.events(type_="recall", limit=2)["items"]
+    assert ev[-1]["baseline_chars"] == len("deploy fact on homeserver")
+
+    # Explicit scope="skills-archive" or explicit kinds=["skill"]/["doc_chunk"] returns bulk rows.
+    archive_hits = db.recall("deploy homeserver", v, scope="skills-archive", k=10)
+    assert [r["kind"] for r in archive_hits] == ["skill"]
+    doc_hits = db.recall("deploy homeserver", v, scope="project:ops", kinds=["doc_chunk"], k=10)
+    assert [r["kind"] for r in doc_hits] == ["doc_chunk"]
+    unfiltered = db.recall("deploy homeserver", v, scope="all", exclude_kinds=(), k=10)
+    assert {r["kind"] for r in unfiltered} == {"fact", "skill", "doc_chunk"}
+
+
+def test_remember_returns_conflict_candidates_without_false_batch_or_bulk_hits(tmp_path):
+    """Same-scope facts in [0.62, 0.90) surface as conflict_candidates; batch siblings and bulk rows do not."""
+    db = LoggedDatabase(tmp_path / "test_conflicts.db")
+    base = make_embedding(101)
+    old_id = db.remember(["Branch feat/loop is not deployed yet."], [base], scope="project:mc")["saved_ids"][0]
+    # Unrelated fact in same scope (~0.0 cosine) and bulk doc_chunk at 0.75 cosine should both be ignored.
+    db.remember(["Unrelated fact about postgres pool size."], [make_embedding(202)], scope="project:mc")
+    db.remember(["Doc chunk mentioning feat/loop deployment."], [make_near_embedding(base, 0.75, seed=303)],
+                scope="project:mc", kind="doc_chunk")
+    # Same vector in a different scope should not cross-trigger.
+    db.remember(["Other project branch not deployed."], [base], scope="project:other")
+
+    v_update = make_near_embedding(base, target_sim=0.74, seed=404)
+    v_sibling = make_near_embedding(v_update, target_sim=0.76, seed=505)
+    res = db.remember(
+        facts=["Production was deployed at commit 69e84f4.", "Systemd unit restarted cleanly after deploy."],
+        embeddings=[v_update, v_sibling],
+        scope="project:mc",
+    )
+    assert len(res["saved_ids"]) == 2
+    assert res["skipped"] == []
+    # Only preexisting old_id surfaces, not the batch sibling or the doc_chunk or other scope.
+    assert [c["existing_id"] for c in res["conflict_candidates"]] == [old_id]
+    cand = res["conflict_candidates"][0]
+    assert 0.62 <= cand["similarity"] < 0.90
+    assert cand["existing_content"] == "Branch feat/loop is not deployed yet."
+    assert cand["new_id"] in res["saved_ids"]
+
+    # Superseding old_id retires it so a follow-up write does not see it as a conflict.
+    v_next = make_near_embedding(base, target_sim=0.72, seed=606)
+    res_sup = db.remember(["Deployed commit a1b2c3d to production."], [v_next], scope="project:mc", supersedes=old_id)
+    assert res_sup["conflict_candidates"] == []
+
+
+def test_open_handoffs_repo_first_recent_and_context_pack_hits(tmp_path):
+    """Handoffs scope cleanly, recent() prioritizes repo facts ahead of global, and context_pack credits hits."""
+    db = LoggedDatabase(tmp_path / "test_handoffs_pack.db")
+    repo_fact = db.remember(["Repo uses port 8420."], [None], scope="project:app", kind="fact")["saved_ids"][0]
+    handoff_id = db.remember(["OPEN: fix flaky timeout in worker."], [None], scope="project:app", kind="handoff")["saved_ids"][0]
+    retired_h = db.remember(["OPEN: old resolved handoff."], [None], scope="project:app", kind="handoff")["saved_ids"][0]
+    db.forget(retired_h, reason="resolved")
+    db.remember(["Other repo handoff."], [None], scope="project:other", kind="handoff")
+    # Save 5 newer global facts AFTER repo_fact: recent("project:app") must still keep repo_fact first!
+    for i in range(5):
+        db.remember([f"Global preference {i}"], [None], scope="global", kind="fact")
+
+    assert [h["id"] for h in db.open_handoffs("project:app")] == [handoff_id]
+    assert len(db.open_handoffs("all")) == 2
+
+    scoped_only = db.recent("project:app", include_global=False, limit=5)
+    assert {r["id"] for r in scoped_only} == {repo_fact, handoff_id}
+
+    with_global = db.recent("project:app", include_global=True, limit=3)
+    assert with_global[0]["scope"] == "project:app"
+    assert repo_fact in {r["id"] for r in with_global}
+
+    # Logging a query-less context_pack credits hits and clears never_recalled without skewing confident rate.
+    db.log_context_pack(scope="project:app", k=5, ids=[handoff_id, repo_fact], served_chars=60, latency_ms=3.2)
+    hits = db.hit_map()
+    assert hits[handoff_id]["hits"] == 1 and hits[repo_fact]["hits"] == 1
+    stats = db.usage_stats(days=30)
+    assert stats["recalls"] == 0 and stats["confident"] == 0
+    assert stats["per_day"][-1]["recall"] == 1
+    never_ids = {m["id"] for m in stats["never_recalled"]}
+    assert handoff_id not in never_ids and repo_fact not in never_ids
