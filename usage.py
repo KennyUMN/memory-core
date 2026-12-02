@@ -143,7 +143,7 @@ class LoggedDatabase(MemoryDatabase):
         start = time.perf_counter()
         res = super().remember(facts, *args, **kwargs)
         self._log(
-            "remember", scope=kwargs.get("scope", "global"), query=(facts[0][:200] if facts else None),
+            "remember", scope=res.get("scope", kwargs.get("scope", "global")), query=(facts[0][:200] if facts else None),
             ids=res["saved_ids"], served_chars=sum(len(f) for f in facts),
             latency_ms=(time.perf_counter() - start) * 1000,
             detail={"facts": len(facts), "near_duplicates": len(res.get("near_duplicates", [])),
@@ -158,6 +158,11 @@ class LoggedDatabase(MemoryDatabase):
         ok = super().forget(memory_id, reason)
         self._log("forget", ids=[memory_id], detail={"reason": reason, "retired": ok})
         return ok
+
+    def merge_scope(self, source, target):
+        moved = super().merge_scope(source, target)
+        self._log("merge_scope", scope=target.strip(), detail={"source": source.strip(), "moved": moved})
+        return moved
 
     def verify(self, memory_id):
         ok = super().verify(memory_id)

@@ -49,6 +49,9 @@ class FakeDatabase:
     def scope_hint(self, scope: Optional[str] = None) -> Optional[Dict[str, Any]]:
         return None
 
+    def resolve_scope(self, scope: Optional[str]) -> Optional[str]:
+        return scope
+
     def remember(
         self,
         facts: List[str],

@@ -627,6 +627,8 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
           <div class="slot" id="agents"></div>
           <p class="sub-h">Where recalls land</p>
           <div class="slot" id="scopes"></div>
+          <p class="sub-h">Look-alike scopes</p>
+          <div class="slot" id="merges"></div>
         </article>
         <article class="sheet">
           <h3>Last heard</h3>
@@ -1007,6 +1009,7 @@ function renderLedger(u, st, ev, first) {
   renderBalance(u);
   barList($("agents"), u.by_agent, "No agent activity in this range.");
   barList($("scopes"), u.by_scope, "No recalls in this range.");
+  renderMerges(st.scope_merges || []);
   renderLatest((ev.items || []).slice(0, LATEST_N));
 }
 
@@ -1061,6 +1064,27 @@ function barList(box, counts, emptyText) {
     f.style.setProperty("--w", n / max);
     return h("li", null, h("span", { class: "k", title: k }, k), h("span", { class: "track" }, f), h("span", { class: "n" }, fmtN(n)));
   })));
+}
+
+function renderMerges(pairs) {
+  if (!pairs.length) { $("merges").replaceChildren(emptyP("Every project has one scope.")); return; }
+  $("merges").replaceChildren(h("ul", { class: "bars" }, pairs.map((p) => {
+    const btn = h("button", { type: "button", title: `Move every memory in ${p.source} to ${p.target}` }, "Merge");
+    btn.addEventListener("click", () => mergeScope(p));
+    return h("li", null, h("span", { class: "k", title: p.source }, `${p.source} (${fmtN(p.source_active)})`),
+      h("span", { class: "k", title: p.target }, `→ ${p.target} (${fmtN(p.target_active)})`), btn);
+  })));
+}
+
+async function mergeScope(p) {
+  if (!confirm(`Move every memory in ${p.source} into ${p.target}?`)) return;
+  try {
+    await apiSend("POST", "/api/v1/scopes/merge", { source: p.source, target: p.target });
+    S.corpus = null;
+    load();
+  } catch (err) {
+    alert(`Could not merge ${p.source}: ${err.message}`);
+  }
 }
 
 function summary(e) {

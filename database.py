@@ -97,6 +97,40 @@ def similar_scopes(scope: str, counts: Dict[str, int], limit: int = MAX_SIMILAR_
     return [s for _, _, s in sorted(scored, key=lambda t: (-t[0], -t[1], t[2]))[:limit]]
 
 
+def _scope_prefix(scope: str) -> str:
+    return scope.split(":", 1)[0].strip().casefold()
+
+
+def canonical_scope(scope: str, counts: Dict[str, int]) -> str:
+    """One spelling per scope: lowercased, then folded into an existing scope with the same name key.
+
+    'project:BandarTracker' and 'project:bandartracker' both land in 'project:bandar-tracker' once
+    that scope holds memories. Scopes without a prefix ('global', 'all', 'skills-archive') pass through."""
+    if ":" not in scope:
+        return scope
+    prefix, name = (part.strip() for part in scope.split(":", 1))
+    lowered = f"{prefix.casefold()}:{name.casefold()}"
+    key = _scope_key(lowered)
+    same = [s for s in counts if ":" in s and _scope_prefix(s) == prefix.casefold() and _scope_key(s) == key]
+    if not key or not same:
+        return lowered
+    return min(same, key=lambda s: (s != s.casefold(), -counts[s], s))
+
+
+def scope_merge_suggestions(counts: Dict[str, int]) -> List[Dict[str, Any]]:
+    """Pairs of look-alike prefixed scopes, each suggesting the smaller one merge into the larger."""
+    out = []
+    for scope, n in sorted(counts.items()):
+        if ":" not in scope:
+            continue
+        for other in similar_scopes(scope, counts):
+            bigger = (counts[other], other == other.casefold()) > (n, scope == scope.casefold())
+            if ":" in other and _scope_prefix(other) == _scope_prefix(scope) and bigger:
+                out.append({"source": scope, "source_active": n, "target": other, "target_active": counts[other]})
+                break
+    return out
+
+
 def scope_filter(scope: Optional[str]) -> Tuple[str, List[str]]:
     """SQL clause for a scope: 'all'/None means every scope; any other scope also includes 'global'."""
     if not scope or scope == "all":
@@ -326,6 +360,7 @@ class MemoryDatabase:
         duplicate_threshold: float = DUPLICATE_THRESHOLD,
         dedup: bool = True
     ) -> Dict[str, Any]:
+        scope = self.resolve_scope(scope)
         now = datetime.now(timezone.utc).isoformat()
         clean_tags = redact_data(tags or [])
         clean_source = redact_data(source or {})
@@ -475,6 +510,7 @@ class MemoryDatabase:
             "count": len(saved_ids),
             "pending_embedding_ids": pending_embedding_ids,
             "superseded": superseded,
+            "scope": scope,
         }
 
     def recall(
@@ -644,15 +680,35 @@ class MemoryDatabase:
                 [*BULK_KINDS, *params],
             ).fetchone()[0]
 
+    def scope_counts(self) -> Dict[str, int]:
+        """Active memories per scope."""
+        with self._get_conn() as conn:
+            return {r[0]: r[1] for r in conn.execute(
+                "SELECT scope, COUNT(*) FROM memories WHERE valid_to IS NULL GROUP BY scope")}
+
+    def resolve_scope(self, scope: Optional[str]) -> Optional[str]:
+        """The canonical spelling of a scope (see canonical_scope); reads and writes both go through it."""
+        if not scope or ":" not in scope:
+            return scope
+        return canonical_scope(scope, self.scope_counts())
+
+    def merge_scope(self, source: str, target: str) -> int:
+        """Move every memory, active and retired, from one prefixed scope to another; returns rows moved."""
+        source, target = source.strip(), target.strip()
+        if ":" not in source or ":" not in target:
+            raise ValueError("both scopes need a prefix such as 'project:'")
+        if source == target:
+            raise ValueError("source and target are the same scope")
+        with self._get_conn() as conn:
+            return conn.execute("UPDATE memories SET scope = ? WHERE scope = ?", (target, source)).rowcount
+
     def scope_hint(self, scope: Optional[str]) -> Optional[Dict[str, Any]]:
         """For a scope with no active memories of its own, say so and name look-alike scopes that have some.
 
         Recall in such a scope silently falls back to global, which hides a mistyped project name."""
         if not scope or scope in ("all", "global"):
             return None
-        with self._get_conn() as conn:
-            counts = {r[0]: r[1] for r in conn.execute(
-                "SELECT scope, COUNT(*) FROM memories WHERE valid_to IS NULL GROUP BY scope")}
+        counts = self.scope_counts()
         if counts.get(scope):
             return None
         similar = similar_scopes(scope, counts)
@@ -698,11 +754,12 @@ class MemoryDatabase:
             clause, params = "scope = ?", [scope]
         with self._get_conn() as conn:
             rows = conn.execute(
-                f"SELECT id, kind, scope, content, source, created_by, valid_from FROM memories "
+                f"SELECT id, kind, scope, content, source, tags, created_by, valid_from FROM memories "
                 f"WHERE valid_to IS NULL AND kind = ? AND {clause} ORDER BY valid_from DESC, id DESC LIMIT ?",
                 [HANDOFF_KIND, *params, limit],
             ).fetchall()
-        return [{**dict(r), "source": json.loads(r["source"] or "{}")} for r in rows]
+        return [{**dict(r), "source": json.loads(r["source"] or "{}"), "tags": json.loads(r["tags"] or "[]")}
+                for r in rows]
 
     def recent(self, scope: Optional[str] = None, kinds: Optional[List[str]] = None, limit: int = 8,
                include_global: bool = True) -> List[Dict[str, Any]]:
@@ -826,9 +883,10 @@ class MemoryDatabase:
             for i in range(days - 1, -1, -1):
                 d = (today - timedelta(days=i)).isoformat()
                 per_day.append({"day": d, "n": counts.get(d, 0)})
+            by_scope = group("scope")
             return {
                 "active": one("SELECT COUNT(*) FROM memories WHERE valid_to IS NULL"),
                 "retired": one("SELECT COUNT(*) FROM memories WHERE valid_to IS NOT NULL"),
-                "by_kind": group("kind"), "by_scope": group("scope"), "by_creator": group("created_by"),
-                "per_day": per_day,
+                "by_kind": group("kind"), "by_scope": by_scope, "by_creator": group("created_by"),
+                "per_day": per_day, "scope_merges": scope_merge_suggestions(by_scope),
             }

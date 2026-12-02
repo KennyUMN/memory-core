@@ -109,6 +109,7 @@ async def build_context_pack(scope: str, query: Optional[str], k: int,
     """Profile, open handoffs, recent episodes, and the top memories for a scope in one bounded call."""
     start = time.perf_counter()
     k = max(1, min(k, MAX_K))
+    scope = await asyncio.to_thread(db.resolve_scope, scope)
     handoffs = await asyncio.to_thread(db.open_handoffs, scope)
     handoff_ids = {h["id"] for h in handoffs}
     has_query = bool(query and query.strip())
@@ -266,6 +267,7 @@ async def memory_recall(
         return {"results": [], "count": 0}
     
     query, k = redact_secrets(query[:MAX_QUERY_CHARS]), max(1, min(k, MAX_K))
+    scope = await asyncio.to_thread(db.resolve_scope, scope)
     # Generate query embedding with task instruction
     q_emb = await embed_query_or_none(query)
     results = await recall_ranked(query, q_emb, k, scope=scope, kinds=kinds,
@@ -445,6 +447,7 @@ class RememberRequest(BaseModel):
     supersedes: Optional[int] = None
     tags: Optional[List[str]] = None
     source: Optional[Annotated[str, StringConstraints(max_length=MAX_SOURCE_CHARS)]] = None
+    dedup: bool = True
 
 class RecallRequest(BaseModel):
     query: Annotated[str, StringConstraints(max_length=MAX_QUERY_CHARS)]
@@ -462,6 +465,10 @@ class ContextPackRequest(BaseModel):
 class ProfileRequest(BaseModel):
     key: str
     value: str
+
+class ScopeMergeRequest(BaseModel):
+    source: Annotated[str, StringConstraints(min_length=3, max_length=MAX_SOURCE_CHARS)]
+    target: Annotated[str, StringConstraints(min_length=3, max_length=MAX_SOURCE_CHARS)]
 
 class ForgetRequest(BaseModel):
     id: int
@@ -543,7 +550,7 @@ def set_profile_api(req: ProfileRequest, agent: str = Depends(verify_token)):
 
 async def save_facts(facts: List[str], *, kind: str, scope: str, source: Optional[Dict[str, Any]],
                      created_by: str, supersedes: Optional[int] = None,
-                     tags: Optional[List[str]] = None) -> Dict[str, Any]:
+                     tags: Optional[List[str]] = None, dedup: bool = True) -> Dict[str, Any]:
     """The REST remember path: redact, embed (pending on failure), then store with dedup."""
     facts = [redact_secrets(f) for f in facts]
     embedding_failed = False
@@ -563,7 +570,8 @@ async def save_facts(facts: List[str], *, kind: str, scope: str, source: Optiona
         supersedes=supersedes,
         tags=tags,
         source=source,
-        created_by=created_by
+        created_by=created_by,
+        dedup=dedup
     )
     if embedding_failed:
         res["embedding_pending"] = True
@@ -573,17 +581,18 @@ async def save_facts(facts: List[str], *, kind: str, scope: str, source: Optiona
 @app.post("/api/v1/remember")
 async def remember_api(req: RememberRequest, agent: str = Depends(verify_token)):
     return await save_facts(req.facts, kind=req.kind, scope=req.scope, source=source_ref(req.source),
-                            created_by=agent, supersedes=req.supersedes, tags=req.tags)
+                            created_by=agent, supersedes=req.supersedes, tags=req.tags, dedup=req.dedup)
 
 @app.post("/api/v1/recall")
 async def recall_api(req: RecallRequest, agent: str = Depends(verify_token)):
     query = redact_secrets(req.query)
+    scope = await asyncio.to_thread(db.resolve_scope, req.scope)
     q_emb = await embed_query_or_none(query)
-    results = await recall_ranked(query, q_emb, req.k, scope=req.scope, kinds=req.kinds,
+    results = await recall_ranked(query, q_emb, req.k, scope=scope, kinds=req.kinds,
                                   include_superseded=req.include_superseded)
-    return await with_scope_hint({"results": results, "count": len(results),
-                                  "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, req.scope)},
-                                 req.scope)
+    return await with_scope_hint({"results": results, "count": len(results), "scope": scope,
+                                  "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope)},
+                                 scope)
 
 
 @app.post("/api/v1/context-pack")
@@ -604,6 +613,14 @@ def forget_api(req: ForgetRequest, agent: str = Depends(verify_token)):
     res = db.forget(req.id, req.reason)
     return {"id": req.id, "retired": res}
 
+@app.post("/api/v1/scopes/merge")
+def merge_scopes_api(req: ScopeMergeRequest, agent: str = Depends(verify_token)):
+    try:
+        moved = db.merge_scope(req.source, req.target)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"source": req.source.strip(), "target": req.target.strip(), "moved": moved}
+
 @app.post("/api/v1/verify")
 def verify_api(req: VerifyRequest, agent: str = Depends(verify_token)):
     return verify_memory(req.id, req.ok, req.note)
@@ -611,7 +628,7 @@ def verify_api(req: VerifyRequest, agent: str = Depends(verify_token)):
 @app.get("/api/v1/browse")
 def browse_api(scope: Optional[str] = None, kind: Optional[str] = None, state: str = "active",
                q: Optional[str] = None, limit: int = 25, offset: int = 0, agent: str = Depends(verify_token)):
-    page = db.browse(scope=scope, kind=kind, state=state, q=q, limit=min(max(limit, 1), 200), offset=max(offset, 0))
+    page = db.browse(scope=db.resolve_scope(scope), kind=kind, state=state, q=q, limit=min(max(limit, 1), 200), offset=max(offset, 0))
     hits = db.hit_map()
     for item in page["items"]:
         item.update(hits.get(item["id"], {"hits": 0, "last_recalled": None}))

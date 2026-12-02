@@ -3,8 +3,9 @@
 
 Asks $MEMORY_CORE_URL (with $MEMORY_CORE_TOKEN) for the repo scope's context pack, then prints a
 compact startup brief containing open cross-agent handoffs, top repo memories, facts due for a
-30-day check (memory_verify), and look-alike scopes when the repo's own scope is empty. Prints
-nothing when nothing needs attention.
+30-day check (memory_verify), and look-alike scopes when the repo's own scope is empty. Git batons
+(git_baton.py) for the current branch are retired instead of shown once that branch is clean and
+pushed. Prints nothing when nothing needs attention.
 
 Stdlib only. It never fails the session: every error ends in a quiet exit 0.
 """
@@ -15,6 +16,9 @@ import sys
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import git_baton  # noqa: E402
 
 REQUEST_TIMEOUT = 3.0
 GIT_TIMEOUT = 2.0
@@ -89,6 +93,26 @@ def render(scope: str, pack: Dict[str, Any]) -> str:
     return "\n".join([f"memory-core ({scope}):", *lines])[:MAX_CONTEXT_CHARS]
 
 
+def retire_clean_batons(cwd: str, pack: Dict[str, Any], forget: Callable[[int, str], Any]) -> Dict[str, Any]:
+    """The pack without this branch's git batons when the branch is now clean and pushed (retiring them)."""
+    handoffs = pack.get("open_handoffs") or []
+    if not any(git_baton.BATON_TAG in (h.get("tags") or []) for h in handoffs):
+        return pack
+    state = git_baton.git_state(cwd)
+    if not git_baton.is_clean(state):
+        return pack
+    kept = []
+    for h in handoffs:
+        if not git_baton.is_baton_for(h, state["branch"]):
+            kept.append(h)
+            continue
+        try:
+            forget(h["id"], f"branch {state['branch']} is clean and pushed")
+        except OSError:  # unreachable server: keep showing the baton rather than hide it unretired
+            kept.append(h)
+    return {**pack, "open_handoffs": kept}
+
+
 def _extract_cwd(payload: Dict[str, Any]) -> Optional[str]:
     if payload.get("cwd"):
         return str(payload["cwd"])
@@ -122,7 +146,10 @@ def run(stdin_text: str, env: dict, call: Optional[Api] = None) -> str:
     scope = project_scope(cwd)
     if not scope:
         return ""
-    return render(scope, call(url, token, "/api/v1/context-pack", {"scope": scope, "k": PACK_K, "include_global": False}))
+    pack = call(url, token, "/api/v1/context-pack", {"scope": scope, "k": PACK_K, "include_global": False})
+    scope = pack.get("scope") or scope
+    pack = retire_clean_batons(cwd, pack, lambda mid, reason: call(url, token, "/api/v1/forget", {"id": mid, "reason": reason}))
+    return render(scope, pack)
 
 
 def main() -> int:
