@@ -627,6 +627,8 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
           <div class="slot" id="agents"></div>
           <p class="sub-h">Where recalls land</p>
           <div class="slot" id="scopes"></div>
+          <p class="sub-h" title="closed: the branch became clean and pushed; replaced: a newer baton took over; dismissed: retired by hand">Git batons</p>
+          <div class="slot" id="batons"></div>
           <p class="sub-h">Look-alike scopes</p>
           <div class="slot" id="merges"></div>
         </article>
@@ -1009,6 +1011,8 @@ function renderLedger(u, st, ev, first) {
   renderBalance(u);
   barList($("agents"), u.by_agent, "No agent activity in this range.");
   barList($("scopes"), u.by_scope, "No recalls in this range.");
+  const batons = st.batons || {};
+  barList($("batons"), Object.values(batons).some(Boolean) ? batons : {}, "No git batons yet.");
   renderMerges(st.scope_merges || []);
   renderLatest((ev.items || []).slice(0, LATEST_N));
 }

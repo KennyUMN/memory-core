@@ -61,8 +61,11 @@ def _clip(text: Any, limit: int = MAX_FACT_CHARS) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
-def render(scope: str, pack: Dict[str, Any]) -> str:
-    """The startup brief text, or "" when nothing in the pack needs attention."""
+def render(scope: str, pack: Dict[str, Any], host: Optional[str] = None) -> str:
+    """The startup brief text, or "" when nothing in the pack needs attention.
+
+    A git baton written on a host other than `host` is labeled, so this session does not redo work
+    that is still sitting uncommitted or unpushed on another machine."""
     lines = []
     similar = [s["scope"] for s in (pack.get("scope_hint") or {}).get("similar_scopes", [])]
     if similar:
@@ -79,7 +82,10 @@ def render(scope: str, pack: Dict[str, Any]) -> str:
         lines.append("- Open handoffs for this repo (when resolved, retire with memory_forget(id, reason)):")
         for h in handoffs:
             by = f" [by {h['created_by']}]" if h.get("created_by") else ""
-            lines.append(f"  #{h['id']}{by} {_clip(h['content'])}")
+            origin = git_baton.baton_host(h)
+            elsewhere = (f" [WIP on {origin}: continue it there or coordinate; do not redo it here]"
+                         if origin and host and origin != host else "")
+            lines.append(f"  #{h['id']}{by}{elsewhere} {_clip(h['content'])}")
     if memories:
         lines.append("- Active repo memories (retire outdated ones with memory_forget(id, reason)):")
         lines += [f"  #{m['id']} {_clip(m['content'])}" for m in memories]
@@ -107,7 +113,7 @@ def retire_clean_batons(cwd: str, pack: Dict[str, Any], forget: Callable[[int, s
             kept.append(h)
             continue
         try:
-            forget(h["id"], f"branch {state['branch']} is clean and pushed")
+            forget(h["id"], git_baton.clean_reason(state["branch"]))
         except OSError:  # unreachable server: keep showing the baton rather than hide it unretired
             kept.append(h)
     return {**pack, "open_handoffs": kept}
@@ -149,7 +155,7 @@ def run(stdin_text: str, env: dict, call: Optional[Api] = None) -> str:
     pack = call(url, token, "/api/v1/context-pack", {"scope": scope, "k": PACK_K, "include_global": False})
     scope = pack.get("scope") or scope
     pack = retire_clean_batons(cwd, pack, lambda mid, reason: call(url, token, "/api/v1/forget", {"id": mid, "reason": reason}))
-    return render(scope, pack)
+    return render(scope, pack, git_baton.this_host())
 
 
 def main() -> int:

@@ -17,6 +17,10 @@ MAX_CONFLICT_CANDIDATES = 3
 # Bulk kinds (indexed skills, doc chunks) drown out facts in recall, delta, and context packs.
 BULK_KINDS = ("skill", "doc_chunk")
 HANDOFF_KIND = "handoff"
+# Git batons come from hooks/git_baton.py; these phrases match its retire reasons.
+GIT_BATON_TAG = "auto-git"
+BATON_CLOSED_MARK = "is clean and pushed"
+BATON_REPLACED_MARK = "replaced by a newer git baton"
 MAX_OPEN_HANDOFFS = 10
 SKILLS_SCOPE = "skills-archive"
 
@@ -129,6 +133,15 @@ def scope_merge_suggestions(counts: Dict[str, int]) -> List[Dict[str, Any]]:
                 out.append({"source": scope, "source_active": n, "target": other, "target_active": counts[other]})
                 break
     return out
+
+
+def baton_outcome(valid_to: Optional[str], reason: Optional[str]) -> str:
+    """open, closed (branch clean and pushed), replaced (newer baton), or dismissed (retired by hand)."""
+    if valid_to is None:
+        return "open"
+    if BATON_CLOSED_MARK in (reason or ""):
+        return "closed"
+    return "replaced" if BATON_REPLACED_MARK in (reason or "") else "dismissed"
 
 
 def scope_filter(scope: Optional[str]) -> Tuple[str, List[str]]:
@@ -884,9 +897,14 @@ class MemoryDatabase:
                 d = (today - timedelta(days=i)).isoformat()
                 per_day.append({"day": d, "n": counts.get(d, 0)})
             by_scope = group("scope")
+            batons = {"open": 0, "closed": 0, "replaced": 0, "dismissed": 0}
+            for valid_to, reason in conn.execute(
+                    "SELECT valid_to, retired_reason FROM memories WHERE kind = ? AND tags LIKE ?",
+                    (HANDOFF_KIND, f'%"{GIT_BATON_TAG}"%')):
+                batons[baton_outcome(valid_to, reason)] += 1
             return {
                 "active": one("SELECT COUNT(*) FROM memories WHERE valid_to IS NULL"),
                 "retired": one("SELECT COUNT(*) FROM memories WHERE valid_to IS NOT NULL"),
                 "by_kind": group("kind"), "by_scope": by_scope, "by_creator": group("created_by"),
-                "per_day": per_day, "scope_merges": scope_merge_suggestions(by_scope),
+                "per_day": per_day, "scope_merges": scope_merge_suggestions(by_scope), "batons": batons,
             }

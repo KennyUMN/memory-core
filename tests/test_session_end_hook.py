@@ -213,3 +213,23 @@ def test_session_start_brief_drops_a_retired_baton(tmp_path):
         return baton_pack(MAIN_BATON) if path == "/api/v1/context-pack" else {"retired": True}
     assert start.run(json.dumps({"cwd": str(repo)}), ENV, api) == ""
     assert calls == ["/api/v1/context-pack", "/api/v1/forget"]
+
+
+def test_brief_labels_batons_left_on_another_host():
+    mine = {"id": 7, "scope": "project:demo", "content": "A session on mac ended on branch main.",
+            "tags": ["auto-git", "branch:main", "checkout:mac:1234abcd"]}
+    theirs = {"id": 5, "scope": "project:demo", "content": "A session on laptop ended on branch main.", "tags": OTHER_CHECKOUT}
+    text = start.render("project:demo", baton_pack(mine, theirs, NOTE), host="mac")
+    assert "#5 [WIP on laptop: continue it there or coordinate; do not redo it here]" in text
+    assert "#7 A session on mac" in text and "#9 OPEN" in text and text.count("WIP on") == 1
+    assert "WIP on" not in start.render("project:demo", baton_pack(theirs), host=None)
+    assert baton.baton_host(NOTE) is None and baton.baton_host(theirs) == "laptop"
+
+
+def test_retire_reasons_match_what_the_dashboard_counts():
+    import database
+    assert database.GIT_BATON_TAG == baton.BATON_TAG
+    assert database.baton_outcome("2026-12-02", baton.clean_reason("feat/x")) == "closed"
+    assert database.baton_outcome("2026-12-02", baton.REPLACED_REASON) == "replaced"
+    assert database.baton_outcome("2026-12-02", "handoff resolved") == "dismissed"
+    assert database.baton_outcome(None, None) == "open"

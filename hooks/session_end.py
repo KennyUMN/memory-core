@@ -52,14 +52,14 @@ def run(stdin_text: str, env: dict, post: Optional[Post] = None, fetch: Optional
     old = open_batons(url, token, scope, state, fetch)
     if git_baton.is_clean(state):
         for m in old:
-            post(url, token, "/api/v1/forget", {"id": m["id"], "reason": f"branch {state['branch']} is clean and pushed"})
+            post(url, token, "/api/v1/forget", {"id": m["id"], "reason": git_baton.clean_reason(state["branch"])})
         return f"retired {len(old)}" if old else ""
 
     text = git_baton.baton_text(state)
     if any(m["content"] == text for m in old):
         return ""
     for m in old:
-        post(url, token, "/api/v1/forget", {"id": m["id"], "reason": "replaced by a newer git baton"})
+        post(url, token, "/api/v1/forget", {"id": m["id"], "reason": git_baton.REPLACED_REASON})
     # Batons for other branches share this wording, so near-duplicate skipping must stay off.
     post(url, token, "/api/v1/remember", {
         "facts": [text], "kind": "handoff", "scope": scope, "tags": git_baton.baton_tags(state),

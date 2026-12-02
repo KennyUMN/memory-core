@@ -15,6 +15,9 @@ GIT_TIMEOUT = 2.0
 BATON_TAG = "auto-git"
 MAX_FILES_SHOWN = 4
 MAX_PATH_CHARS = 60
+# database.py classifies retired batons by these phrases for the dashboard's closure count.
+REPLACED_REASON = "replaced by a newer git baton"
+CLEAN_REASON_SUFFIX = "is clean and pushed"
 
 
 def _git(cwd: str, *args: str) -> Optional[str]:
@@ -33,13 +36,29 @@ def git_state(cwd: str) -> Dict[str, Any]:
     unpushed = 0
     if sha and _git(cwd, "remote"):
         unpushed = int(_git(cwd, "rev-list", "--count", "HEAD", "--not", "--remotes") or 0)
-    host = socket.gethostname().split(".")[0]
+    host = this_host()
     toplevel = _git(cwd, "rev-parse", "--show-toplevel") or cwd
     return {"branch": branch, "sha": sha or "no-commits", "host": host,
             "checkout": f"{host}:{hashlib.sha1(toplevel.encode()).hexdigest()[:8]}",
             "dirty": [line[3:] for line in lines if not line.startswith("??")],
             "untracked": [line[3:] for line in lines if line.startswith("??")],
             "unpushed": unpushed}
+
+
+def this_host() -> str:
+    return socket.gethostname().split(".")[0]
+
+
+def clean_reason(branch: str) -> str:
+    return f"branch {branch} {CLEAN_REASON_SUFFIX}"
+
+
+def baton_host(memory: Dict[str, Any]) -> Optional[str]:
+    """The host that wrote a git baton, or None for any other memory."""
+    tags = memory.get("tags") or []
+    if BATON_TAG not in tags:
+        return None
+    return next((t.split(":")[1] for t in tags if t.startswith("checkout:") and t.count(":") >= 2), None)
 
 
 def is_clean(state: Dict[str, Any]) -> bool:

@@ -93,3 +93,14 @@ async def test_merge_rejects_same_or_unprefixed_scopes(db):
     for body in ({"source": "project:x-y", "target": "project:x-y"}, {"source": "global", "target": "project:x-y"}):
         r = await call("POST", "/api/v1/scopes/merge", body)
         assert r.status_code == 400
+
+
+def test_stats_count_git_baton_outcomes(db):
+    tags = ["auto-git", "branch:main", "checkout:mac:1234abcd"]
+    ids = [db.remember([f"A session on mac ended on branch main with {n} commit(s) on no remote."], [None],
+                       kind="handoff", scope="project:demo", tags=tags, dedup=False)["saved_ids"][0] for n in range(4)]
+    db.remember(["OPEN: a hand-written handoff."], [None], kind="handoff", scope="project:demo")
+    db.forget(ids[0], "replaced by a newer git baton")
+    db.forget(ids[1], "branch main is clean and pushed")
+    db.forget(ids[2], "handoff resolved")
+    assert db.stats()["batons"] == {"open": 1, "closed": 1, "replaced": 1, "dismissed": 1}
