@@ -539,6 +539,95 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
   .view, .drawer-panel, .pal, .reveal .fill, .reveal .line, .reveal .wipe { animation-name: fade !important; }
   .card:hover { transform: none; }
 }
+
+/* Attention strip */
+.attention { margin: var(--sp-5) 0 0; }
+.attention-head { display: flex; align-items: baseline; gap: 12px; margin: 0 0 var(--sp-2); font: 500 var(--t-xs)/1.2 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); }
+.attention-head b { color: var(--stamp); font-weight: 600; }
+.attn { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: var(--sp-2); }
+.attn button {
+  display: grid; gap: 4px; align-content: start; text-align: left; padding: var(--sp-3) var(--sp-3) var(--sp-3) var(--sp-4); min-height: 6.5rem;
+  background: var(--card); color: var(--ink); border: 1px solid var(--rule); border-left: 4px solid var(--ac, var(--stamp)); box-shadow: var(--shadow);
+  cursor: pointer; font: inherit; transition: transform var(--dur-1) var(--ease-out), border-color var(--dur-1);
+}
+.attn button:hover:not(:disabled) { transform: translateY(-2px); border-color: var(--ink-3); border-left-color: var(--ac, var(--stamp)); }
+.attn button:disabled { cursor: default; box-shadow: none; background: transparent; border-left-color: var(--rule-strong); color: var(--ink-3); }
+.attn .n { font: 600 var(--t-xl)/1 var(--font-serif); font-variant-numeric: lining-nums tabular-nums; color: var(--ac, var(--stamp)); }
+.attn button:disabled .n { color: var(--ink-3); }
+.attn .l { font: 600 var(--t-sm)/1.25 var(--font-serif); }
+.attn .s { font: var(--t-xs)/1.35 var(--font-mono); color: var(--ink-3); }
+.attn .a-handoff { --ac: var(--ochre); }
+.attn .a-verify { --ac: var(--sea); }
+.attn .a-gaps { --ac: var(--stamp); }
+.attn .a-dormant { --ac: var(--plum); }
+.attn .a-merge { --ac: var(--moss); }
+.all-clear { margin: 0; font: italic var(--t-md)/1.4 var(--font-serif); color: var(--ink-2); }
+
+/* Kind chips and freshness */
+.kind { display: inline-block; padding: 1px 7px; border-radius: 999px; font: 500 var(--t-xs)/1.5 var(--font-mono); color: var(--kc, var(--ink-2)); background: color-mix(in oklab, var(--kc, var(--ink-2)) 13%, transparent); white-space: nowrap; }
+.k-fact { --kc: var(--ink-2); }
+.k-handoff { --kc: var(--ochre); }
+.k-skill { --kc: var(--sea); }
+.k-doc_chunk { --kc: var(--plum); }
+.k-decision, .k-preference { --kc: var(--moss); }
+.fresh { white-space: nowrap; font: var(--t-xs)/1.45 var(--font-mono); }
+.fresh::before { content: "● "; }
+.f-ok { color: var(--moss); }
+.f-stale { color: var(--ochre); }
+.f-new { color: var(--ink-3); }
+.card-meta .btn, .card-meta .kind { position: relative; z-index: 1; }
+
+/* Stacks table */
+.mem-table { width: 100%; border-collapse: collapse; background: var(--card); box-shadow: var(--shadow); font-size: var(--t-sm); }
+.mem-table th { position: sticky; top: 0; z-index: 1; padding: 10px 10px 8px; text-align: left; background: var(--paper-sunk); border-bottom: 2px solid var(--ink); font: 500 var(--t-xs)/1.2 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-3); white-space: nowrap; }
+.mem-table td { padding: 9px 10px; vertical-align: top; border-bottom: 1px solid var(--rule); }
+.mem-table tbody tr { cursor: pointer; }
+.mem-table tbody tr:hover { background: var(--paper-sunk); }
+.mem-table .card-open::after { content: none; }
+.mem-table .txt { min-width: 18rem; line-height: 1.45; overflow-wrap: anywhere; }
+.mem-table .mono { font: var(--t-xs)/1.45 var(--font-mono); color: var(--ink-2); overflow-wrap: anywhere; }
+.mem-table .mono small { display: block; color: var(--ink-3); }
+.mem-table .hits { min-width: 6rem; }
+.mem-table .hits .track { display: block; position: relative; height: 5px; margin-top: 5px; background: var(--paper-sunk); overflow: hidden; }
+.mem-table .hits .fill { background: var(--stamp); }
+.mem-table tr.is-retired .txt { color: var(--ink-3); text-decoration: line-through; text-decoration-color: var(--stamp-rule); }
+.table-wrap { overflow-x: auto; }
+
+/* Playground */
+.play-note { margin: 0 0 var(--sp-3); font: var(--t-xs)/1.5 var(--font-mono); color: var(--ink-3); }
+.play-verdict { margin: var(--sp-3) 0; font: 600 var(--t-md)/1.3 var(--font-serif); }
+.play-verdict.is-weak { color: var(--stamp); }
+.play-verdict.is-ok { color: var(--moss); }
+.play-list { list-style: none; margin: 0; padding: 0; counter-reset: r; }
+.play-list li { display: grid; grid-template-columns: 2rem minmax(0, 1fr) minmax(8rem, 13rem); gap: 6px 14px; align-items: start; padding: 10px 0; border-bottom: 1px dotted var(--rule-strong); }
+.play-list .rk { font: 600 var(--t-lg)/1 var(--font-serif); color: var(--ink-3); }
+.play-list .open { padding: 0; border: 0; background: none; text-align: left; font: inherit; color: inherit; cursor: pointer; overflow-wrap: anywhere; }
+.play-list .open:hover { color: var(--stamp); }
+.play-list .sub { display: block; margin-top: 4px; font: var(--t-xs)/1.45 var(--font-mono); color: var(--ink-3); }
+.play-list .meter .fill { background: var(--sea); }
+.play-list .meter.is-weak .fill { background: var(--ochre); }
+.gap-list .btn.small { margin-top: 6px; }
+
+/* Drawer actions and lineage */
+.d-acts { display: flex; flex-wrap: wrap; gap: 8px; margin: var(--sp-4) 0 0; }
+.d-acts .btn.go { border-color: var(--moss); color: var(--moss); }
+.d-edit { display: grid; gap: 8px; margin-top: var(--sp-4); }
+.d-edit textarea { width: 100%; min-height: 8rem; padding: 10px; font: 1rem/1.5 var(--font-serif); color: var(--ink); background: var(--paper); border: 1px solid var(--rule-strong); resize: vertical; }
+.d-edit .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.d-msg { min-height: 1.4em; margin: 6px 0 0; font: var(--t-xs)/1.4 var(--font-mono); color: var(--ink-3); }
+.d-msg.is-err { color: var(--stamp); }
+.lineage { list-style: none; margin: 0 0 var(--sp-4); padding: 0; }
+.lineage li { padding: 6px 0; border-bottom: 1px dotted var(--rule-strong); font-size: 0.97rem; }
+.lineage .rel { display: block; font: var(--t-xs)/1.4 var(--font-mono); color: var(--ink-3); }
+.lineage button { padding: 0; border: 0; background: none; text-align: left; font: inherit; color: inherit; cursor: pointer; overflow-wrap: anywhere; }
+.lineage button:hover { color: var(--stamp); }
+.lineage b { color: var(--stamp); font: 600 var(--t-xs) var(--font-mono); }
+
+/* Compact baton counts */
+.tally { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0; font: var(--t-sm)/1.3 var(--font-mono); color: var(--ink-3); }
+.tally b { font: 600 var(--t-md)/1 var(--font-serif); color: var(--ink); margin-right: 4px; }
+.tally .is-open b { color: var(--ochre); }
+.peak { margin: 6px 0 0; font: var(--t-xs)/1.4 var(--font-mono); color: var(--ink-3); }
 </style>
 </head>
 <body>
@@ -567,6 +656,7 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
           <option value="7">7 days</option><option value="30">30 days</option><option value="90">90 days</option>
         </select>
       </label>
+      <button class="btn" type="button" id="bulkBtn" aria-pressed="false" title="Show or hide the bulk skills-archive scope in Stacks, Chronicle and Recall (b)">Skills archive</button>
       <button class="btn" type="button" id="autoBtn" aria-pressed="false" title="Refresh every 15 seconds (a)">Auto 15s</button>
       <button class="btn" type="button" id="refreshBtn" title="Refresh now (r)">Refresh</button>
       <button class="btn" type="button" id="palBtn" title="Command palette (⌘K or /)">Find <kbd>⌘K</kbd></button>
@@ -583,7 +673,7 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
       <button class="tab" role="tab" id="t-log" data-view="log" aria-controls="v-log" aria-selected="false" tabindex="-1">Log <kbd>5</kbd></button>
       <button class="tab" role="tab" id="t-skills" data-view="skills" aria-controls="v-skills" aria-selected="false" tabindex="-1">Skills <kbd>6</kbd></button>
     </div>
-    <p class="colophon">Browse and retire.<br><kbd>1–6</kbd> views · <kbd>/</kbd> find<br><kbd>r</kbd> refresh · <kbd>a</kbd> auto<br><span id="hostName"></span></p>
+    <p class="colophon">Browse and retire.<br><kbd>1–6</kbd> views · <kbd>/</kbd> find<br><kbd>r</kbd> refresh · <kbd>a</kbd> auto · <kbd>b</kbd> skills<br><span id="hostName"></span></p>
   </nav>
 
   <main>
@@ -591,6 +681,7 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
       <div class="notice" hidden></div>
       <h2 class="sr">Ledger</h2>
       <p class="abstract slot" id="abstract"></p>
+      <section class="attention" aria-labelledby="attnTitle"><p class="attention-head" id="attnTitle">Needs you</p><div class="slot" id="attention"></div></section>
       <dl class="figures slot" id="figures"></dl>
       <div class="ledger-hero">
         <div class="hero-side">
@@ -644,7 +735,7 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
       <div class="notice" hidden></div>
       <header class="view-head">
         <h2>Stacks</h2>
-        <p class="lede">Every card on file. The left edge runs warm the more often recall returns a memory; a dashed edge means it was never returned.</p>
+        <p class="lede">Every card on file. The left edge runs warm the more often recall returns a memory; a dashed edge means it was never returned. A green dot means checked in the last 30 days, an amber dot means nobody has checked it in 30+ days.</p>
       </header>
       <div class="controls">
         <label class="search"><span class="sr">Search memory text</span><input id="q" type="search" placeholder="Search the stacks…" autocomplete="off"></label>
@@ -658,6 +749,16 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
           <button type="button" data-st="all" aria-pressed="false">All</button>
         </div>
       </div>
+      <div class="controls">
+        <label class="sr" for="fFocus">Focus</label>
+        <select id="fFocus"><option value="">Every card</option><option value="handoff">Open handoffs</option><option value="verify">Unchecked 30+ days</option><option value="dormant">Dormant 14+ days</option><option value="verified">Verified</option></select>
+        <label class="sr" for="fSort">Sort</label>
+        <select id="fSort"><option value="new">Newest first</option><option value="hits">Most returned</option><option value="recent">Recently returned</option><option value="stale">Longest unchecked</option></select>
+        <div class="seg" role="group" aria-label="Layout" id="layoutSeg">
+          <button type="button" data-layout="cards" aria-pressed="true">Cards</button>
+          <button type="button" data-layout="table" aria-pressed="false">Table</button>
+        </div>
+      </div>
       <p class="count" id="stacksCount" aria-live="polite"></p>
       <div class="slot" id="cards"></div>
       <div class="pager"><button class="btn" type="button" id="memPrev">← Newer</button><span id="memPage"></span><button class="btn" type="button" id="memNext">Older →</button></div>
@@ -668,7 +769,7 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
       <header class="view-head">
         <h2>Chronicle</h2>
         <p class="lede">Each memory is a line from the moment it was written to the moment it was retired, or on to now. Nothing is deleted, so retired lines stay on the record.</p>
-        <p class="fine">Spacing follows the order of events, not clock time, so a busy minute and a quiet month get equal room.</p>
+        <p class="fine" id="chronHint">Spacing follows clock time. Lanes are ordered by their latest write.</p>
       </header>
       <div class="legend" aria-hidden="true">
         <span><i class="lg-line"></i>held (warmer = returned more)</span>
@@ -688,6 +789,17 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
       </header>
       <div class="recall-grid">
         <article class="sheet wide">
+          <h3>Ask the core <small>a real recall, logged under this token</small></h3>
+          <p class="play-note">Runs the same hybrid search agents use. It shows up in the log and counts toward hits, so it runs only when you press Recall.</p>
+          <form class="controls" id="playForm">
+            <label class="search"><span class="sr">Query</span><input id="playQ" type="search" placeholder="Ask what an agent would ask…" autocomplete="off" maxlength="2000"></label>
+            <label class="sr" for="playScope">Scope</label>
+            <select id="playScope"><option value="all">all scopes</option></select>
+            <button class="btn" type="submit" id="playGo">Recall</button>
+          </form>
+          <div class="slot" id="playOut"></div>
+        </article>
+        <article class="sheet wide">
           <h3>Gaps <small id="gapRange"></small></h3>
           <div class="slot" id="gaps"></div>
         </article>
@@ -696,7 +808,7 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
           <div class="slot" id="top"></div>
         </article>
         <article class="sheet">
-          <h3>Dormant <small>held, never returned</small></h3>
+          <h3>Dormant <small id="dormantRange">held, never returned</small></h3>
           <div class="slot" id="dormant"></div>
         </article>
         <article class="sheet wide">
@@ -789,7 +901,7 @@ const SVGNS = "http://www.w3.org/2000/svg";
 const VIEWS = ["ledger", "stacks", "chronicle", "recall", "log", "skills"];
 const TITLES = { ledger: "Ledger", stacks: "Stacks", chronicle: "Chronicle", recall: "Recall", log: "Log", skills: "Skills" };
 const TYPES = { recall: "recall", context_pack: "pack", search_docs: "docs", remember: "remember", verify: "verify", forget: "forget" };
-const PAGE = 30, EV_PAGE = 40, LATEST_N = 6, AUTO_MS = 15000, CORPUS_CAP = 2000, ALIKE_MIN = 0.6, ALIKE_MAX_ITEMS = 600;
+const PAGE = 30, EV_PAGE = 40, LATEST_N = 6, AUTO_MS = 15000, CORPUS_CAP = 6000, ALIKE_MIN = 0.6, ALIKE_MAX_ITEMS = 600;
 
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
@@ -811,7 +923,14 @@ const S = {
   scores: new Map(),
   confSim: 0.4,
   pal: { items: [], active: 0 },
+  bulk: store.get("mc_bulk") === "1",
+  layout: store.get("mc_layout") === "table" ? "table" : "cards",
+  play: { q: "", scope: "all", busy: false, res: null, err: "" },
 };
+
+// skills-archive holds hundreds of imported SKILL.md cards; views hide it unless asked.
+const BULK_SCOPES = new Set(["skills-archive"]);
+const DAY_MS = 86400e3, STALE_DAYS = 30, DORMANT_DAYS = 14, CORPUS_TTL_MS = 60e3, PLAY_K = 10, SIMILAR_MIN = 0.3, SIMILAR_N = 5;
 
 /* ---------- helpers ---------- */
 
@@ -885,6 +1004,46 @@ async function apiSend(method, path, body) {
   return data;
 }
 
+// Reuse the corpus until the counts change or it is a minute old, so tab switches stay cheap.
+async function corpusFresh(st) {
+  st = st || await api("/api/v1/stats");
+  const key = `${st.active}/${st.retired}`;
+  if (!S.corpus || S.corpusKey !== key || Date.now() - (S.corpusAt || 0) > CORPUS_TTL_MS) {
+    S.corpus = await fetchCorpus();
+    S.corpusKey = key;
+    S.corpusAt = Date.now();
+  }
+  return S.corpus;
+}
+function patchCorpus(id, patch) {
+  if (S.corpus) S.corpus = { ...S.corpus, items: S.corpus.items.map((x) => (x.id === id ? { ...x, ...patch } : x)) };
+}
+const isBulk = (m) => BULK_SCOPES.has(m.scope);
+const shown = (items) => (S.bulk ? items : items.filter((m) => !isBulk(m)));
+const ageDays = (s) => (Date.now() - toMs(s)) / DAY_MS;
+const isOpenHandoff = (m) => !m.valid_to && m.kind === "handoff";
+const needsVerify = (m) => !m.valid_to && !isBulk(m) && m.kind !== "handoff" && ageDays(m.verified_at || m.valid_from) > STALE_DAYS;
+const isDormant = (m) => !m.valid_to && !isBulk(m) && !m.hits && ageDays(m.valid_from) > DORMANT_DAYS;
+const FOCUS = { handoff: isOpenHandoff, verify: needsVerify, dormant: isDormant, verified: (m) => !m.valid_to && !!m.verified_at };
+const wordSet = (s) => new Set(String(s).toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) || []);
+function overlap(a, b) {
+  let inter = 0;
+  for (const w of a) if (b.has(w)) inter++;
+  const union = a.size + b.size - inter;
+  return union ? inter / union : 0;
+}
+function kindChip(m) { return h("span", { class: "kind k-" + String(m.kind).replace(/[^\w-]/g, "") }, m.kind); }
+function freshness(m) {
+  if (m.valid_to || isBulk(m)) return null;
+  if (m.verified_at) {
+    const d = ageDays(m.verified_at);
+    return d > STALE_DAYS ? { cls: "stale", label: `checked ${Math.floor(d)}d ago` } : { cls: "ok", label: "verified " + fmtRel(m.verified_at) };
+  }
+  const d = ageDays(m.valid_from);
+  return d > STALE_DAYS ? { cls: "stale", label: `unchecked ${Math.floor(d)}d` } : { cls: "new", label: "not checked yet" };
+}
+function freshEl(m) { const f = freshness(m); return f ? h("span", { class: "fresh f-" + f.cls }, f.label) : null; }
+
 async function fetchCorpus() {
   const items = [];
   let total = Infinity;
@@ -917,31 +1076,23 @@ function emptyP(text) { return h("p", { class: "empty" }, text); }
 const LOADERS = {
   async ledger() {
     const [u, st, ev] = await Promise.all([api(`/api/v1/usage?days=${S.days}`), api("/api/v1/stats"), api(`/api/v1/events?limit=${TOPO.EVENTS}`)]);
-    const key = `${st.active}/${st.retired}`;
-    if (!S.corpus || S.corpusKey !== key) { S.corpus = await fetchCorpus(); S.corpusKey = key; }
-    const corpus = S.corpus;
-    return (first) => { renderLedger(u, st, ev, first); renderTopo(corpus, ev.items || [], st); };
+    const corpus = await corpusFresh(st);
+    return (first) => { renderLedger(u, st, ev, first); renderAttention(st, u, corpus); renderTopo(corpus, ev.items || [], st); };
   },
   async stacks() {
-    const p = new URLSearchParams({ state: S.mem.st, limit: PAGE, offset: S.mem.offset });
-    for (const [key, id] of [["q", "q"], ["scope", "fScope"], ["kind", "fKind"]]) { const v = $(id).value.trim(); if (v) p.set(key, v); }
-    const [page, corpus] = await Promise.all([api("/api/v1/browse?" + p), S.corpus ? S.corpus : fetchCorpus()]);
-    S.corpus = corpus;
-    return () => renderStacks(page, corpus);
+    const corpus = await corpusFresh();
+    return () => renderStacks(corpus);
   },
   async chronicle() {
-    const [corpus, ev] = await Promise.all([fetchCorpus(), api("/api/v1/events?type=recall&limit=200")]);
-    S.corpus = corpus;
+    const [corpus, ev] = await Promise.all([corpusFresh(), api("/api/v1/events?type=recall&limit=200")]);
     return (first) => renderChronicle(corpus, ev.items || [], first);
   },
   async recall() {
-    const [u, corpus] = await Promise.all([api(`/api/v1/usage?days=${S.days}`), fetchCorpus()]);
-    S.corpus = corpus;
+    const [u, corpus] = await Promise.all([api(`/api/v1/usage?days=${S.days}`), corpusFresh()]);
     return (first) => renderRecall(u, corpus, first);
   },
   async skills() {
-    const [corpus, src] = await Promise.all([fetchCorpus(), api("/api/v1/skills/sources")]);
-    S.corpus = corpus;
+    const [corpus, src] = await Promise.all([corpusFresh(), api("/api/v1/skills/sources")]);
     return () => { renderSources(src.sources || []); renderSkills(corpus); };
   },
   async log() {
@@ -1010,19 +1161,68 @@ function renderLedger(u, st, ev, first) {
   renderTraffic(u.per_day || [], u.days);
   renderBalance(u);
   barList($("agents"), u.by_agent, "No agent activity in this range.");
-  barList($("scopes"), u.by_scope, "No recalls in this range.");
-  const batons = st.batons || {};
-  barList($("batons"), Object.values(batons).some(Boolean) ? batons : {}, "No git batons yet.");
+  barList($("scopes"), foldScopes(u.by_scope, st.by_scope), "No recalls in this range.");
+  renderBatons(st.batons || {});
   renderMerges(st.scope_merges || []);
   renderLatest((ev.items || []).slice(0, LATEST_N));
+}
+
+function renderAttention(st, u, corpus) {
+  const held = corpus.items.filter((m) => !m.valid_to);
+  const handoffs = held.filter((m) => m.kind === "handoff");
+  const batons = handoffs.filter((m) => (m.tags || []).includes("auto-git")).length;
+  const weak = Math.max(0, (u.recalls || 0) - (u.confident || 0));
+  const merges = (st.scope_merges || []).length;
+  const cards = [
+    ["handoff", handoffs.length, plural(handoffs.length, "open handoff", "open handoffs"),
+      batons ? `${batons} ${plural(batons, "is a git baton", "are git batons")}` : "pick up or resolve", () => focusStacks("handoff")],
+    ["verify", held.filter(needsVerify).length, "unchecked 30+ days", "verify or retire", () => focusStacks("verify")],
+    ["gaps", weak, plural(weak, "weak recall", "weak recalls"), `last ${u.days} days, best match < ${u.confident_sim}`, () => setView("recall")],
+    ["dormant", held.filter(isDormant).length, "dormant cards", `never returned, ${DORMANT_DAYS}+ days old`, () => focusStacks("dormant")],
+    ["merge", merges, plural(merges, "look-alike scope", "look-alike scopes"), "merge into one spelling", () => $("merges").scrollIntoView({ behavior: "smooth", block: "center" })],
+  ];
+  const open = cards.filter((c) => c[1] > 0).length;
+  $("attnTitle").replaceChildren("Needs you ", open ? h("b", null, `${open} of ${cards.length}`) : null);
+  put($("attention"),
+    h("div", { class: "attn" }, cards.map(([key, n, label, sub, go]) =>
+      h("button", { type: "button", class: "a-" + key, disabled: !n, "data-k": "attn-" + key, onclick: go },
+        h("span", { class: "n" }, fmtN(n)), h("span", { class: "l" }, label), h("span", { class: "s" }, sub)))),
+    open ? null : h("p", { class: "all-clear" }, "Nothing needs you right now."),
+    corpus.truncated ? h("p", { class: "fine" }, `Counted from the newest ${fmtN(corpus.items.length)} of ${fmtN(corpus.total)} cards.`) : null);
+}
+function focusStacks(focus) {
+  $("fFocus").value = focus;
+  $("fScope").value = "";
+  $("fKind").value = "";
+  $("q").value = "";
+  S.mem.st = "active";
+  S.mem.offset = 0;
+  for (const x of $("stateSeg").querySelectorAll("button")) x.setAttribute("aria-pressed", String(x.dataset.st === "active"));
+  setView("stacks");
+}
+// Usage events keep the scope spelling an agent sent; fold old spellings into the canonical scope.
+function foldScopes(counts, known) {
+  const nameKey = (s) => String(s).toLowerCase().replace(/[^a-z0-9:]/g, "");
+  const canon = new Map(Object.keys(known || {}).map((s) => [nameKey(s), s]));
+  const out = {};
+  for (const [s, n] of Object.entries(counts || {})) {
+    const k = canon.get(nameKey(s)) || s;
+    out[k] = (out[k] || 0) + n;
+  }
+  return out;
+}
+function renderBatons(b) {
+  const keys = ["open", "closed", "replaced", "dismissed"];
+  if (!keys.some((k) => b[k])) { $("batons").replaceChildren(emptyP("No git batons yet.")); return; }
+  $("batons").replaceChildren(h("p", { class: "tally" }, keys.map((k) => h("span", { class: "is-" + k }, h("b", null, fmtN(b[k] || 0)), k))));
 }
 
 function renderTraffic(days, span) {
   const box = $("traffic"), W = 12, H = 150, MID = 92;
   $("trafficRange").textContent = `last ${span} days`;
   const tot = days.reduce((a, d) => [a[0] + (d.recall || 0), a[1] + (d.remember || 0), a[2] + (d.forget || 0)], [0, 0, 0]);
-  const max = Math.max(1, ...days.map((d) => Math.max(d.recall || 0, (d.remember || 0) + (d.forget || 0))));
-  const up = (MID - 4) / max, down = (H - MID - 4) / max;
+  const maxUp = Math.max(1, ...days.map((d) => d.recall || 0)), maxDown = Math.max(1, ...days.map((d) => (d.remember || 0) + (d.forget || 0)));
+  const up = (v) => (Math.sqrt(v) * (MID - 4)) / Math.sqrt(maxUp), down = (v) => (Math.sqrt(v) * (H - MID - 4)) / Math.sqrt(maxDown);
   const svg = sv("svg", { viewBox: `0 0 ${Math.max(1, days.length) * W} ${H}`, preserveAspectRatio: "none", role: "img", class: "wipe",
     "aria-label": `Daily traffic: ${tot[0]} recalls, ${tot[1]} remembered, ${tot[2]} forgotten` });
   svg.append(sv("rect", { class: "b-base", x: 0, y: MID, width: days.length * W, height: 1 }));
@@ -1031,9 +1231,10 @@ function renderTraffic(days, span) {
     const t = sv("title");
     t.textContent = `${d.day}: ${d.recall || 0} recalls, ${d.remember || 0} remembered, ${d.forget || 0} forgotten`;
     g.append(t, sv("rect", { x: i * W, y: 0, width: W, height: H, fill: "transparent" }));
-    if (d.recall) g.append(sv("rect", { class: "b-recall", x, width: w, y: MID - d.recall * up, height: d.recall * up }));
-    if (d.remember) g.append(sv("rect", { class: "b-remember", x, width: w, y: MID + 2, height: d.remember * down }));
-    if (d.forget) g.append(sv("rect", { class: "b-forget", x, width: w, y: MID + 2 + (d.remember || 0) * down, height: d.forget * down }));
+    const rem = d.remember || 0, fgt = d.forget || 0;
+    if (d.recall) g.append(sv("rect", { class: "b-recall", x, width: w, y: MID - up(d.recall), height: up(d.recall) }));
+    if (rem) g.append(sv("rect", { class: "b-remember", x, width: w, y: MID + 2, height: down(rem) }));
+    if (fgt) g.append(sv("rect", { class: "b-forget", x, width: w, y: MID + 2 + down(rem), height: down(rem + fgt) - down(rem) }));
     if (!d.recall && !d.remember && !d.forget) g.append(sv("rect", { class: "b-zero", x, width: w, y: MID - 2, height: 2 }));
     svg.append(g);
   });
@@ -1042,7 +1243,9 @@ function renderTraffic(days, span) {
     keyItem("var(--ochre)", `remembered below · ${fmtN(tot[1])}`),
     keyItem("var(--ink-3)", `forgotten · ${fmtN(tot[2])}`));
   const axis = days.length ? h("div", { class: "axis-days" }, h("span", null, fmtDay(days[0].day + "T12:00:00")), h("span", null, "today")) : null;
-  put(box, svg, axis, key, tot[0] + tot[1] + tot[2] ? null : emptyP("No traffic in this range yet."));
+  const peak = days.reduce((a, d) => (((d.recall || 0) + (d.remember || 0) + (d.forget || 0)) > a.n ? { d, n: (d.recall || 0) + (d.remember || 0) + (d.forget || 0) } : a), { d: null, n: 0 });
+  const peakP = peak.d ? h("p", { class: "peak" }, `Bar height uses a square-root scale. Busiest day ${fmtDay(peak.d.day + "T12:00:00")}: ${fmtN(peak.n)} events.`) : null;
+  put(box, svg, axis, key, peakP, tot[0] + tot[1] + tot[2] ? null : emptyP("No traffic in this range yet."));
 }
 function keyItem(color, text) { const s = h("span", null, text); s.style.setProperty("--sw", color); return s; }
 
@@ -1547,28 +1750,78 @@ function tally(items, key) {
   return [...m.entries()].sort((a, b) => String(a[0]).localeCompare(String(b[0])));
 }
 
-function renderStacks(page, corpus) {
+const SORTS = {
+  new: (a, b) => toMs(b.valid_from) - toMs(a.valid_from) || b.id - a.id,
+  hits: (a, b) => (b.hits || 0) - (a.hits || 0) || b.id - a.id,
+  recent: (a, b) => (toMs(b.last_recalled) || 0) - (toMs(a.last_recalled) || 0) || b.id - a.id,
+  stale: (a, b) => toMs(a.verified_at || a.valid_from) - toMs(b.verified_at || b.valid_from) || a.id - b.id,
+};
+function stackItems(corpus) {
+  const words = $("q").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const scope = $("fScope").value, kind = $("fKind").value, focus = FOCUS[$("fFocus").value], st = S.mem.st;
+  const hit = (m) => {
+    if (!words.length) return true;
+    const hay = `#${m.id} ${m.content} ${(m.tags || []).join(" ")} ${m.created_by}`.toLowerCase();
+    return words.every((w) => hay.includes(w));
+  };
+  return corpus.items.filter((m) => (st === "all" || (st === "active") === !m.valid_to)
+    && (scope ? m.scope === scope : S.bulk || !isBulk(m))
+    && (!kind || m.kind === kind) && (!focus || focus(m)) && hit(m))
+    .sort(SORTS[$("fSort").value] || SORTS.new);
+}
+
+function renderStacks(corpus) {
   fillSelect($("fScope"), tally(corpus.items, "scope").map(([k, c]) => [k, `${k} (${c.held}/${c.all})`]), "Every scope");
-  fillSelect($("fKind"), tally(corpus.items, "kind").map(([k, c]) => [k, `${k} (${c.held}/${c.all})`]), "Every kind");
-  const m = S.mem, items = page.items || [];
-  m.total = page.total || 0;
+  fillSelect($("fKind"), tally(shown(corpus.items), "kind").map(([k, c]) => [k, `${k} (${c.held}/${c.all})`]), "Every kind");
+  const m = S.mem, all = stackItems(corpus);
+  m.total = all.length;
+  if (m.offset >= m.total) m.offset = Math.max(0, Math.floor((m.total - 1) / PAGE) * PAGE);
+  const items = all.slice(m.offset, m.offset + PAGE);
   const maxHits = Math.max(1, ...corpus.items.map((x) => x.hits || 0));
-  const filtered = $("q").value.trim() || $("fScope").value || $("fKind").value || m.st !== "active";
-  $("stacksCount").textContent = m.total ? `Showing ${fmtN(m.offset + 1)}–${fmtN(m.offset + items.length)} of ${fmtN(m.total)}` : "";
+  const filtered = $("q").value.trim() || $("fScope").value || $("fKind").value || $("fFocus").value || m.st !== "active";
+  const hidden = !S.bulk && !$("fScope").value ? corpus.items.filter((x) => isBulk(x) && (m.st === "all" || (m.st === "active") === !x.valid_to)).length : 0;
+  $("stacksCount").textContent = (m.total ? `Showing ${fmtN(m.offset + 1)}–${fmtN(m.offset + items.length)} of ${fmtN(m.total)}` : "")
+    + (hidden ? ` · ${fmtN(hidden)} skills-archive cards hidden (press b to show)` : "")
+    + (corpus.truncated ? ` · searching the newest ${fmtN(corpus.items.length)} of ${fmtN(corpus.total)}` : "");
   const box = $("cards");
   if (!items.length) {
     box.replaceChildren(emptyP(filtered ? "No cards match these filters." : "The stacks are empty. Cards appear once an agent calls remember."));
-  } else {
+  } else if (S.layout === "table") {
+    box.replaceChildren(memTable(items, maxHits));
+  } else if ($("fSort").value === "new" && !$("fScope").value) {
     const groups = new Map();
     for (const it of items) { if (!groups.has(it.scope)) groups.set(it.scope, []); groups.get(it.scope).push(it); }
     box.replaceChildren(...[...groups.entries()].flatMap(([scope, list]) => [
       h("div", { class: "lane-head" }, h("h3", null, scope), h("small", null, `${list.length} on this page`)),
       h("div", { class: "cards" }, list.map((it) => card(it, maxHits))),
     ]));
+  } else {
+    box.replaceChildren(h("div", { class: "cards" }, items.map((it) => card(it, maxHits))));
   }
   $("memPage").textContent = m.total ? `page ${Math.floor(m.offset / PAGE) + 1} of ${Math.ceil(m.total / PAGE)}` : "";
   $("memPrev").disabled = m.offset === 0;
   $("memNext").disabled = m.offset + PAGE >= m.total;
+}
+
+function memTable(items, maxHits) {
+  const head = ["#", "Memory", "Scope · kind", "Written", "Returned", "Checked"];
+  return h("div", { class: "table-wrap" }, h("table", { class: "mem-table" },
+    h("thead", null, h("tr", null, head.map((t) => h("th", { scope: "col" }, t)))),
+    h("tbody", null, items.map((m) => memRow(m, maxHits)))));
+}
+function memRow(m, maxHits) {
+  const hits = m.hits || 0, fill = h("span", { class: "fill" });
+  fill.style.setProperty("--w", hits / maxHits);
+  const open = (e) => openMemory(m.id, e.currentTarget.querySelector(".card-open") || e.currentTarget);
+  return h("tr", { class: m.valid_to ? "is-retired" : "", onclick: open },
+    h("td", null, h("button", { class: "card-open", type: "button", "data-k": "r-" + m.id, "aria-label": `Open memory #${m.id}`,
+      onclick: (e) => { e.stopPropagation(); openMemory(m.id, e.currentTarget); } }, "#" + m.id)),
+    h("td", { class: "txt" }, clip(m.content, 240)),
+    h("td", { class: "mono" }, m.scope, h("small", null, kindChip(m), isOpenHandoff(m) ? " open" : "")),
+    h("td", { class: "mono" }, timeEl(m.valid_from), h("small", null, m.created_by)),
+    h("td", { class: "mono hits" }, hits ? `${fmtN(hits)}×` : "never", h("span", { class: "track" }, fill),
+      m.last_recalled ? h("small", null, "last ", timeEl(m.last_recalled)) : null),
+    h("td", { class: "mono" }, m.valid_to ? h("span", null, "retired ", timeEl(m.valid_to)) : freshEl(m) || "—"));
 }
 
 function heatPct(hits, maxHits) { return hits ? Math.round(30 + (70 * hits) / maxHits) + "%" : "0%"; }
@@ -1580,7 +1833,9 @@ function card(m, maxHits) {
     h("p", { class: "card-text" }, m.content),
     h("div", { class: "card-meta" },
       h("button", { class: "card-open", type: "button", "data-k": "m-" + m.id, "aria-label": `Open memory #${m.id}`, onclick: (e) => openMemory(m.id, e.currentTarget) }, "#" + m.id),
-      openHandoff ? stamp("handoff", "handoff") : h("span", null, m.kind),
+      openHandoff ? stamp("handoff", "handoff") : kindChip(m),
+      isBulk(m) || $("fScope").value === m.scope ? null : h("span", null, m.scope),
+      freshEl(m),
       h("span", null, "by " + m.created_by),
       h("span", null, "written ", timeEl(m.valid_from)),
       h("span", { class: "heat" }, hits ? `returned ${hits}×` : "never returned"),
@@ -1722,7 +1977,10 @@ function renderSources(list) {
 
 function renderChronicle(corpus, recalls, first) {
   rememberScores(recalls);
-  const items = corpus.items, box = $("chron");
+  const items = shown(corpus.items), box = $("chron");
+  const hidden = corpus.items.length - items.length;
+  $("chronHint").textContent = "Spacing follows clock time. Lanes are ordered by their latest write."
+    + (hidden ? ` ${fmtN(hidden)} skills-archive cards are hidden; press b to show them.` : "");
   if (!items.length) { box.replaceChildren(emptyP("No memories yet, so there is nothing to chart.")); $("chronNote").textContent = ""; return; }
   const ids = new Set(items.map((m) => m.id));
   const marks = new Map();
@@ -1731,20 +1989,17 @@ function renderChronicle(corpus, recalls, first) {
     if (!marks.has(id)) marks.set(id, []);
     marks.get(id).push({ t: toMs(e.ts), weak: e.top_score != null && e.top_score < S.confSim });
   }
-  const times = new Set();
-  for (const m of items) { times.add(toMs(m.valid_from)); if (m.valid_to) times.add(toMs(m.valid_to)); }
-  for (const list of marks.values()) for (const x of list) times.add(x.t);
-  const slots = [...times].filter(Number.isFinite).sort((a, b) => a - b);
-  const index = new Map(slots.map((t, i) => [t, i]));
-  const n = slots.length;
-  const pos = (t) => (index.has(t) ? index.get(t) / n : 1);
+  const now = Date.now();
+  const t0 = Math.min(...items.map((m) => toMs(m.valid_from)).filter(Number.isFinite), now - DAY_MS);
+  const pos = (t) => (Number.isFinite(t) ? Math.max(0, Math.min(1, (t - t0) / (now - t0))) : 1);
   const maxHits = Math.max(1, ...items.map((x) => x.hits || 0));
 
   const lanes = new Map();
   for (const m of items) { if (!lanes.has(m.scope)) lanes.set(m.scope, []); lanes.get(m.scope).push(m); }
-  const ordered = [...lanes.entries()].sort((a, b) => b[1].length - a[1].length);
+  const latest = (list) => Math.max(...list.map((m) => toMs(m.valid_from)));
+  const ordered = [...lanes.entries()].sort((a, b) => latest(b[1]) - latest(a[1]));
 
-  box.replaceChildren(chronAxis(slots), ...ordered.flatMap(([scope, list]) => {
+  box.replaceChildren(chronAxis(t0, now), ...ordered.flatMap(([scope, list]) => {
     list.sort((a, b) => toMs(a.valid_from) - toMs(b.valid_from) || a.id - b.id);
     const held = list.filter((m) => !m.valid_to).length;
     return [h("h3", { class: "lane-scope" }, scope, h("small", null, `${held} held · ${list.length - held} retired`)),
@@ -1756,15 +2011,23 @@ function renderChronicle(corpus, recalls, first) {
   $("chronNote").textContent = notes.join(" ");
 }
 
-function chronAxis(slots) {
-  const n = slots.length, track = h("div", { class: "axis-track", "aria-hidden": "true" });
-  const spanMs = slots[n - 1] - slots[0];
+const CHRON_TICKS = 5;
+function chronAxis(t0, t1) {
+  const track = h("div", { class: "axis-track", "aria-hidden": "true" });
+  const spanMs = t1 - t0;
   const fmt = (t) => { const d = new Date(t); return spanMs < 36 * 3600e3 ? d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : d.toLocaleDateString(undefined, { day: "numeric", month: "short" }); };
-  const picks = [...new Set([0, Math.round((n - 1) / 3), Math.round((2 * (n - 1)) / 3)])].filter((i) => i < n);
-  picks.forEach((i, k) => { const tk = h("span", { class: "tick" + (k === 0 ? " start" : " mid") }, fmt(slots[i])); tk.style.setProperty("--x", i / n); track.append(tk); });
-  const now = h("span", { class: "tick end" }, "now");
-  now.style.setProperty("--x", 1);
-  track.append(now);
+  const seen = new Set();
+  for (let i = 0; i < CHRON_TICKS; i++) {
+    const x = i / CHRON_TICKS, label = fmt(t0 + x * spanMs);
+    if (seen.has(label)) continue;
+    seen.add(label);
+    const tk = h("span", { class: "tick" + (i === 0 ? " start" : " mid") }, label);
+    tk.style.setProperty("--x", x);
+    track.append(tk);
+  }
+  const end = h("span", { class: "tick end" }, "now");
+  end.style.setProperty("--x", 1);
+  track.append(end);
   return h("div", { class: "axis" }, h("span", { class: "axis-label" }, "memory"), track);
 }
 
@@ -1805,12 +2068,73 @@ function renderRecall(u, corpus) {
       `${m.scope} · last ${fmtRel(m.last_recalled)}${m.valid_to ? " · retired" : ""}`))))
     : emptyP("No memory has been returned by a recall yet."));
 
-  const never = u.never_recalled || [];
+  const pool = shown(corpus.items).filter((m) => !m.valid_to && !m.hits);
+  const never = [...pool].sort(SORTS.stale).slice(0, 20);
+  $("dormantRange").textContent = `${fmtN(pool.length)} held, never returned${S.bulk ? "" : " · skills hidden"}`;
   $("dormant").replaceChildren(never.length
     ? h("ul", { class: "plain" }, never.map((m) => h("li", null, memButton("d-" + m.id, m, "·", null, `#${m.id} · ${m.scope} · written ${fmtRel(m.valid_from)}`))))
     : emptyP("Every held memory has been returned at least once."));
 
-  renderAlike(corpus);
+  renderAlike({ ...corpus, items: shown(corpus.items) });
+  renderPlay(corpus);
+}
+
+/* ---------- playground ---------- */
+
+function renderPlay(corpus) {
+  const scopes = tally(corpus.items.filter((m) => !m.valid_to), "scope").map(([k]) => [k, k]);
+  const sel = $("playScope"), keep = S.play.scope;
+  sel.replaceChildren(h("option", { value: "all" }, "all scopes"), scopes.map(([v, l]) => h("option", { value: v }, l)));
+  sel.value = scopes.some(([v]) => v === keep) ? keep : "all";
+  if (document.activeElement !== $("playQ") && !$("playQ").value) $("playQ").value = S.play.q;
+  $("playGo").disabled = S.play.busy;
+  const p = S.play, out = $("playOut");
+  if (p.busy) { out.replaceChildren(h("p", { class: "fine" }, "Asking the core…")); return; }
+  if (p.err) { out.replaceChildren(h("p", { class: "notice" }, `Recall failed: ${p.err}`)); return; }
+  if (!p.res) { out.replaceChildren(emptyP("Type a question and press Recall. A gap's Try button copies its query here.")); return; }
+  const rs = p.res.results || [], best = Math.max(0, ...rs.map((r) => r.similarity || 0));
+  const ok = rs.length && best >= S.confSim;
+  out.replaceChildren(...[
+    h("p", { class: "play-verdict " + (ok ? "is-ok" : "is-weak") },
+      rs.length ? (ok ? `Confident: best match ${fmtScore(best)}` : `Weak: best match ${fmtScore(best)}, below ${S.confSim}. This query counts as a gap.`) : "Nothing came back."),
+    p.res.scope_hint ? h("p", { class: "fine" }, "Scope hint: " + (typeof p.res.scope_hint === "string" ? p.res.scope_hint : JSON.stringify(p.res.scope_hint))) : null,
+    rs.length ? h("ol", { class: "play-list" }, rs.map((r, i) => playRow(r, i))) : null,
+    h("p", { class: "fine" }, "similarity is the embedding match the confidence line uses; rrf fuses the keyword and vector ranks; rerank is the cross-encoder's score when the reranker is on.")].filter(Boolean));
+}
+function playRow(r, i) {
+  const f = h("span", { class: "fill" }), thr = h("span", { class: "thr" });
+  f.style.setProperty("--w", Math.max(0, Math.min(1, r.similarity || 0)));
+  thr.style.setProperty("--x", S.confSim);
+  const parts = [`sim ${fmtScore(r.similarity)}`];
+  if (r.rrf_score != null) parts.push(`rrf ${Number(r.rrf_score).toFixed(3)}`);
+  if (r.rerank_score != null) parts.push(`rerank ${fmtScore(r.rerank_score)}`);
+  return h("li", null,
+    h("span", { class: "rk" }, i + 1),
+    h("button", { class: "open", type: "button", "data-k": "p-" + r.id, onclick: (e) => openMemory(r.id, e.currentTarget) },
+      clip(r.content, 260), h("span", { class: "sub" }, `#${r.id} · ${r.kind} · ${r.scope}${r.age_days != null ? ` · ${Math.round(r.age_days)}d old` : ""}`)),
+    h("div", null, h("div", { class: "meter" + ((r.similarity || 0) < S.confSim ? " is-weak" : ""), role: "img", "aria-label": `similarity ${fmtScore(r.similarity)}` }, f, thr),
+      h("div", { class: "meter-cap" }, h("span", null, parts.join(" · ")))));
+}
+async function runPlay() {
+  const q = $("playQ").value.trim();
+  if (!q || S.play.busy) return;
+  S.play = { q, scope: $("playScope").value, busy: true, res: null, err: "" };
+  if (S.corpus) renderPlay(S.corpus);
+  try {
+    const res = await apiSend("POST", "/api/v1/recall", { query: q, scope: S.play.scope, k: PLAY_K });
+    S.play = { ...S.play, busy: false, res };
+  } catch (e) {
+    if (e instanceof AuthError) { lock("Token rejected."); return; }
+    S.play = { ...S.play, busy: false, err: e.message };
+  }
+  if (S.corpus) renderPlay(S.corpus);
+}
+function tryGap(g) {
+  $("playQ").value = g.query || "";
+  S.play = { ...S.play, q: g.query || "", scope: g.scope && g.scope !== "-" ? g.scope : "all" };
+  $("playScope").value = [...$("playScope").options].some((o) => o.value === S.play.scope) ? S.play.scope : "all";
+  $("playQ").focus();
+  $("playQ").scrollIntoView({ behavior: "smooth", block: "center" });
 }
 
 function gapItem(threshold) {
@@ -1820,7 +2144,8 @@ function gapItem(threshold) {
     thr.style.setProperty("--x", threshold);
     return h("li", null,
       h("div", null, h("p", { class: "gap-q" }, g.query ? `“${g.query}”` : "(empty query)"),
-        h("p", { class: "gap-meta" }, `${g.agent} · ${g.scope} · `, timeEl(g.ts))),
+        h("p", { class: "gap-meta" }, `${g.agent} · ${g.scope} · `, timeEl(g.ts)),
+        g.query ? h("button", { class: "btn small", type: "button", onclick: () => tryGap(g) }, "Try it above") : null),
       h("div", null, h("div", { class: "meter", role: "img", "aria-label": `best match ${fmtScore(g.top_score)} of 1, threshold ${threshold}` }, f, thr),
         h("div", { class: "meter-cap" }, h("span", null, `best ${fmtScore(g.top_score)}`), h("span", null, `needs ${threshold}`))));
   };
@@ -1952,6 +2277,93 @@ async function openMemory(id, opener) {
   }
 }
 
+function drawerActions(m) {
+  const msg = h("p", { class: "d-msg", "aria-live": "polite" });
+  const say = (t, err) => { msg.textContent = t; msg.classList.toggle("is-err", !!err); };
+  const box = h("div", null);
+  const verify = async (btn) => {
+    btn.disabled = true;
+    try {
+      const r = await apiSend("POST", "/api/v1/verify", { id: m.id, ok: true, note: "checked on the dashboard" });
+      if (!r.verified) throw new Error(`#${m.id} is retired or missing`);
+      patchCorpus(m.id, { verified_at: new Date().toISOString() });
+      S.corpusKey = null;
+      await openMemory(m.id, S.opener);
+      load();
+    } catch (err) {
+      if (err instanceof AuthError) { lock("Token rejected."); return; }
+      btn.disabled = false;
+      say(`Could not verify #${m.id}: ${err.message}`, true);
+    }
+  };
+  const replace = () => {
+    const ta = h("textarea", { "aria-label": "Replacement text", maxlength: "4000" });
+    ta.value = m.content;
+    const save = h("button", { class: "btn go", type: "submit" }, "Save replacement");
+    const form = h("form", { class: "d-edit" }, ta,
+      h("div", { class: "row" }, save, h("button", { class: "btn", type: "button", onclick: () => form.remove() }, "Cancel"),
+        h("span", { class: "fine", style: "margin:0" }, `Writes a new card in ${m.scope} and retires #${m.id} as superseded.`)));
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const text = ta.value.trim();
+      if (!text || text === m.content.trim()) { say("Change the text first.", true); return; }
+      save.disabled = true;
+      try {
+        const r = await apiSend("POST", "/api/v1/remember", { facts: [text], kind: m.kind, scope: m.scope, supersedes: m.id,
+          tags: m.tags && m.tags.length ? m.tags : null, source: `dashboard edit of #${m.id}`, dedup: false });
+        const id = (r.saved_ids || [])[0];
+        if (!id) throw new Error("the server saved nothing");
+        S.corpusKey = null;
+        await openMemory(id, S.opener);
+        load();
+      } catch (err) {
+        if (err instanceof AuthError) { lock("Token rejected."); return; }
+        save.disabled = false;
+        say(`Could not replace #${m.id}: ${err.message}`, true);
+      }
+    });
+    box.replaceChildren(form);
+    ta.focus();
+  };
+  const fr = freshness(m);
+  return h("div", null,
+    h("div", { class: "d-acts" },
+      m.kind === "handoff" ? null : h("button", { class: "btn small go", type: "button", onclick: (e) => verify(e.currentTarget) }, "Still true · verify"),
+      h("button", { class: "btn small", type: "button", onclick: replace }, "Replace text"),
+      fr ? h("span", { class: "fresh f-" + fr.cls, style: "align-self:center" }, fr.label) : null),
+    box, msg);
+}
+
+// Links a card to what replaced it, what it replaced, and held cards in its scope that share most words.
+function lineage(m) {
+  const items = (S.corpus && S.corpus.items) || [];
+  const byId = new Map(items.map((x) => [x.id, x]));
+  const rows = [];
+  const fwd = /(?:superseded by|duplicate of) #(\d+)/.exec(m.retired_reason || "");
+  if (fwd) rows.push(["replaced by", Number(fwd[1])]);
+  for (const x of items) {
+    const r = x.retired_reason || "";
+    if (r === `superseded by #${m.id}`) rows.push(["replaces", x.id]);
+    else if (r === `duplicate of #${m.id}`) rows.push(["absorbed duplicate", x.id]);
+  }
+  const mine = wordSet(m.content);
+  const similar = m.valid_to ? [] : items
+    .filter((x) => x.id !== m.id && !x.valid_to && x.scope === m.scope)
+    .map((x) => ({ x, s: overlap(mine, wordSet(x.content)) }))
+    .filter((p) => p.s >= SIMILAR_MIN).sort((a, b) => b.s - a.s).slice(0, SIMILAR_N);
+  if (!rows.length && !similar.length) return null;
+  const link = (rel, id, extra) => {
+    const x = byId.get(id);
+    return h("li", null, h("span", { class: "rel" }, rel, extra ? " · " + extra : ""),
+      h("button", { type: "button", "data-k": "l-" + id, onclick: (e) => openMemory(id, e.currentTarget) }, h("b", null, "#" + id + " "), x ? clip(x.content, 160) : "(not loaded)"));
+  };
+  return [
+    h("h3", null, "Related cards"),
+    h("p", { class: "fine", style: "margin:0 0 8px" }, "Replacements, and held cards in this scope that share many words. Check those for duplicates or contradictions."),
+    h("ul", { class: "lineage" }, rows.map(([rel, id]) => link(rel, id)), similar.map((p) => link("similar", p.x.id, `${Math.round(p.s * 100)}% words shared`))),
+  ];
+}
+
 async function retireCard(m) {
   const isHandoff = m.kind === "handoff";
   const reason = prompt(isHandoff ? `Resolve handoff #${m.id} — optional note:` : `Retire memory #${m.id} — reason:`, isHandoff ? "handoff resolved" : "");
@@ -1960,7 +2372,8 @@ async function retireCard(m) {
     const r = await apiSend("POST", "/api/v1/forget", { id: m.id, reason: reason.trim() });
     if (!r.retired) throw new Error(`#${m.id} was already retired`);
     const now = new Date().toISOString();
-    if (S.corpus) S.corpus = { ...S.corpus, items: S.corpus.items.map((x) => (x.id === m.id ? { ...x, valid_to: now, retired_reason: reason.trim() } : x)) };
+    patchCorpus(m.id, { valid_to: now, retired_reason: reason.trim() });
+    S.corpusKey = null;
     if (!$("drawer").hidden && $("drawer").dataset.id === String(m.id)) await openMemory(m.id, S.opener);
     load();
   } catch (err) {
@@ -1992,9 +2405,11 @@ function drawerBody(m) {
     h("div", { class: "d-state" }, stamp(retired ? "retired" : "held", retired ? "retired" : "held"), h("span", null, `${m.kind} · ${m.scope}`),
       !retired ? h("button", { class: "btn small", type: "button", style: "margin-left:auto", onclick: () => retireCard(m) }, m.kind === "handoff" ? "Resolve handoff" : "Retire card") : null),
     h("blockquote", { class: "d-text" + (retired ? " is-retired" : "") }, m.content),
+    retired ? null : drawerActions(m),
     life,
     h("dl", { class: "kv" }, fields.filter(([, v]) => v).map(([k, v]) => [h("dt", null, k), h("dd", null, v)])),
     src ? h("pre", { class: "json" }, src) : null,
+    lineage(m),
     h("h3", null, "Recalls that returned it"),
     h("p", { class: "fine", style: "margin:0 0 8px" }, "The latest 20, newest first."),
     hist,
@@ -2146,6 +2561,7 @@ $("autoBtn").addEventListener("click", toggleAuto);
 $("palBtn").addEventListener("click", openPalette);
 $("days").addEventListener("change", (e) => setDays(e.target.value));
 $("toLog").addEventListener("click", () => setView("log"));
+$("playForm").addEventListener("submit", (e) => { e.preventDefault(); runPlay(); });
 $("hostName").textContent = location.host;
 
 const tabs = [...document.querySelectorAll('[role="tab"]')];
@@ -2166,7 +2582,28 @@ $("q").addEventListener("input", () => {
   clearTimeout(S.typing);
   S.typing = setTimeout(() => { S.typing = null; S.mem.offset = 0; load(); }, 260);
 });
-for (const id of ["fScope", "fKind"]) $(id).addEventListener("change", () => { S.mem.offset = 0; load(); });
+for (const id of ["fScope", "fKind", "fFocus", "fSort"]) $(id).addEventListener("change", () => { S.mem.offset = 0; load(); });
+for (const b of $("layoutSeg").querySelectorAll("button")) b.addEventListener("click", () => {
+  S.layout = b.dataset.layout;
+  store.set("mc_layout", S.layout);
+  applyLayout();
+  load();
+});
+function applyLayout() { for (const x of $("layoutSeg").querySelectorAll("button")) x.setAttribute("aria-pressed", String(x.dataset.layout === S.layout)); }
+function applyBulk() {
+  $("bulkBtn").setAttribute("aria-pressed", String(S.bulk));
+  $("bulkBtn").textContent = S.bulk ? "Skills archive: shown" : "Skills archive: hidden";
+}
+function toggleBulk() {
+  S.bulk = !S.bulk;
+  store.set("mc_bulk", S.bulk ? "1" : "0");
+  applyBulk();
+  S.mem.offset = 0;
+  load();
+}
+$("bulkBtn").addEventListener("click", toggleBulk);
+applyLayout();
+applyBulk();
 for (const b of $("stateSeg").querySelectorAll("button")) b.addEventListener("click", () => {
   S.mem.st = b.dataset.st;
   S.mem.offset = 0;
@@ -2208,6 +2645,7 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "/") { e.preventDefault(); openPalette(); }
   else if (e.key === "r") load();
   else if (e.key === "a") toggleAuto();
+  else if (e.key === "b") toggleBulk();
 });
 document.addEventListener("visibilitychange", topoStart);
 document.addEventListener("visibilitychange", () => { if (!document.hidden && S.auto && S.token && !overlayOpen()) load(); });
