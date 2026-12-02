@@ -197,7 +197,8 @@ class LoggedDatabase(MemoryDatabase):
             for r in conn.execute(
                     "SELECT substr(ts, 1, 10) d, type, COUNT(*) n FROM events WHERE ts >= ? GROUP BY d, type", (since,)):
                 bucket = "recall" if r["type"] in RECALL_TYPES else r["type"]
-                if r["d"] in per_day:
+                # The traffic chart has fixed buckets; other event types (merge_scope, ...) stay out of it.
+                if r["d"] in per_day and bucket in per_day[r["d"]]:
                     per_day[r["d"]][bucket] += r["n"]
 
             by_agent = {r[0]: r[1] for r in conn.execute(

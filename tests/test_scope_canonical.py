@@ -86,6 +86,8 @@ async def test_merge_moves_active_and_retired_rows_and_is_logged(db):
     assert r.json()["moved"] == 2
     assert db.scope_counts() == {"project:bandar-tracker": 1}
     assert db.events(type_="merge_scope")["total"] == 2
+    # Event types outside the traffic chart's buckets must not break the usage report.
+    assert sum(d["remember"] for d in db.usage_stats(days=1)["per_day"]) == 2
 
 
 @pytest.mark.asyncio
