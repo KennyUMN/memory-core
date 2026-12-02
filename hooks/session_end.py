@@ -2,8 +2,8 @@
 """SessionEnd hook (Claude Code & Antigravity): leave a git baton for the next agent in this repo.
 
 When a session ends with uncommitted files or commits on no remote, saves one kind=handoff memory
-in the repo scope (see git_baton.py), replacing the previous baton for the same branch. When the
-branch is clean and pushed, retires that branch's baton instead. The next session's
+in the repo scope (see git_baton.py), replacing this checkout's previous baton for the same branch.
+When the branch is clean and pushed, retires that baton instead. The next session's
 hooks/session_context.py shows open batons in its startup brief.
 
 Stdlib only. It never fails the session: every error ends in a quiet exit 0.
@@ -32,10 +32,10 @@ def get(url: str, token: str, path: str) -> Dict[str, Any]:
         return json.loads(resp.read())
 
 
-def open_batons(url: str, token: str, scope: str, branch: str, fetch: Get) -> List[Dict[str, Any]]:
+def open_batons(url: str, token: str, scope: str, state: Dict[str, Any], fetch: Get) -> List[Dict[str, Any]]:
     query = urllib.parse.urlencode({"scope": scope, "kind": "handoff", "limit": BROWSE_LIMIT})
     items = fetch(url, token, f"/api/v1/browse?{query}").get("items", [])
-    return [m for m in items if git_baton.is_baton_for(m, branch)]
+    return [m for m in items if git_baton.is_own_baton(m, state)]
 
 
 def run(stdin_text: str, env: dict, post: Optional[Post] = None, fetch: Optional[Get] = None) -> str:
@@ -49,7 +49,7 @@ def run(stdin_text: str, env: dict, post: Optional[Post] = None, fetch: Optional
     if not scope:
         return ""
     state = git_baton.git_state(cwd)
-    old = open_batons(url, token, scope, state["branch"], fetch)
+    old = open_batons(url, token, scope, state, fetch)
     if git_baton.is_clean(state):
         for m in old:
             post(url, token, "/api/v1/forget", {"id": m["id"], "reason": f"branch {state['branch']} is clean and pushed"})
@@ -62,7 +62,7 @@ def run(stdin_text: str, env: dict, post: Optional[Post] = None, fetch: Optional
         post(url, token, "/api/v1/forget", {"id": m["id"], "reason": "replaced by a newer git baton"})
     # Batons for other branches share this wording, so near-duplicate skipping must stay off.
     post(url, token, "/api/v1/remember", {
-        "facts": [text], "kind": "handoff", "scope": scope, "tags": git_baton.baton_tags(state["branch"]),
+        "facts": [text], "kind": "handoff", "scope": scope, "tags": git_baton.baton_tags(state),
         "source": f"git:{state['branch']}@{state['sha']}", "dedup": False,
     })
     return "saved"

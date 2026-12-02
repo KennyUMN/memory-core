@@ -4,8 +4,8 @@
 Asks $MEMORY_CORE_URL (with $MEMORY_CORE_TOKEN) for the repo scope's context pack, then prints a
 compact startup brief containing open cross-agent handoffs, top repo memories, facts due for a
 30-day check (memory_verify), and look-alike scopes when the repo's own scope is empty. Git batons
-(git_baton.py) for the current branch are retired instead of shown once that branch is clean and
-pushed. Prints nothing when nothing needs attention.
+(git_baton.py) this checkout left on its current branch are retired instead of shown once that
+branch is clean and pushed. Prints nothing when nothing needs attention.
 
 Stdlib only. It never fails the session: every error ends in a quiet exit 0.
 """
@@ -103,7 +103,7 @@ def retire_clean_batons(cwd: str, pack: Dict[str, Any], forget: Callable[[int, s
         return pack
     kept = []
     for h in handoffs:
-        if not git_baton.is_baton_for(h, state["branch"]):
+        if not git_baton.is_own_baton(h, state):
             kept.append(h)
             continue
         try:

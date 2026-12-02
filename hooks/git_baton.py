@@ -1,9 +1,13 @@
 """Git baton: what a session left unfinished in a repo, read from git alone (no LLM).
 
-A baton is one kind=handoff memory tagged "auto-git" and "branch:<name>". hooks/session_end.py
-writes or replaces it when a session ends with uncommitted files or commits on no remote, and both
-hooks retire it once that branch is clean and pushed. Stdlib only.
+A baton is one kind=handoff memory tagged "auto-git", "branch:<name>", and "checkout:<host>:<hash>".
+hooks/session_end.py writes or replaces it when a session ends with uncommitted changes to tracked
+files or commits on no remote, and both hooks retire it once that branch is clean and pushed. A hook
+only replaces or retires batons from its own checkout, so a clean clone on another machine never
+hides work left on this one. Untracked files are named in a baton but never cause one. Stdlib only.
 """
+import hashlib
+import socket
 import subprocess
 from typing import Any, Dict, List, Optional
 
@@ -15,34 +19,40 @@ MAX_PATH_CHARS = 60
 
 def _git(cwd: str, *args: str) -> Optional[str]:
     out = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=GIT_TIMEOUT)
-    return out.stdout.strip() if out.returncode == 0 else None
+    # Only trailing whitespace: porcelain status lines start with a meaningful space (" M path").
+    return out.stdout.rstrip() if out.returncode == 0 else None
 
 
 def git_state(cwd: str) -> Dict[str, Any]:
-    """Branch, short HEAD, uncommitted paths, and commits on no remote for the checkout at cwd.
+    """Branch, short HEAD, changed tracked paths, untracked paths, and commits on no remote at cwd.
 
     Repos without any remote report 0 unpushed commits, since there is nowhere to push them."""
     branch = _git(cwd, "symbolic-ref", "--short", "-q", "HEAD") or "detached"
     sha = _git(cwd, "rev-parse", "--short", "HEAD")
-    status = _git(cwd, "status", "--porcelain") or ""
-    dirty = [line[3:] for line in status.splitlines() if line.strip()]
+    lines = [line for line in (_git(cwd, "status", "--porcelain") or "").splitlines() if line.strip()]
     unpushed = 0
     if sha and _git(cwd, "remote"):
         unpushed = int(_git(cwd, "rev-list", "--count", "HEAD", "--not", "--remotes") or 0)
-    return {"branch": branch, "sha": sha or "no-commits", "dirty": dirty, "unpushed": unpushed}
+    host = socket.gethostname().split(".")[0]
+    toplevel = _git(cwd, "rev-parse", "--show-toplevel") or cwd
+    return {"branch": branch, "sha": sha or "no-commits", "host": host,
+            "checkout": f"{host}:{hashlib.sha1(toplevel.encode()).hexdigest()[:8]}",
+            "dirty": [line[3:] for line in lines if not line.startswith("??")],
+            "untracked": [line[3:] for line in lines if line.startswith("??")],
+            "unpushed": unpushed}
 
 
 def is_clean(state: Dict[str, Any]) -> bool:
     return not state["dirty"] and not state["unpushed"]
 
 
-def baton_tags(branch: str) -> List[str]:
-    return [BATON_TAG, f"branch:{branch}"]
+def baton_tags(state: Dict[str, Any]) -> List[str]:
+    return [BATON_TAG, f"branch:{state['branch']}", f"checkout:{state['checkout']}"]
 
 
-def is_baton_for(memory: Dict[str, Any], branch: str) -> bool:
-    tags = memory.get("tags") or []
-    return BATON_TAG in tags and f"branch:{branch}" in tags
+def is_own_baton(memory: Dict[str, Any], state: Dict[str, Any]) -> bool:
+    """A baton this checkout wrote for its current branch."""
+    return set(baton_tags(state)) <= set(memory.get("tags") or [])
 
 
 def _short(path: str) -> str:
@@ -59,6 +69,9 @@ def baton_text(state: Dict[str, Any]) -> str:
         parts.append(f"{len(dirty)} uncommitted file(s) ({shown}{more})")
     if state["unpushed"]:
         parts.append(f"{state['unpushed']} commit(s) on no remote")
-    return (f"A session ended on branch {state['branch']} at {state['sha']} with {' and '.join(parts)}. "
+    if state.get("untracked"):
+        parts.append(f"{len(state['untracked'])} untracked file(s)")
+    return (f"A session on {state['host']} ended on branch {state['branch']} at {state['sha']} with "
+            f"{', '.join(parts[:-1]) + ' and ' + parts[-1] if len(parts) > 1 else parts[0]}. "
             "Check this work before starting something new; this baton retires itself once the branch "
             "is clean and pushed.")

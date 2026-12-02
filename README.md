@@ -8,6 +8,7 @@ I run it on a home server and use it daily across agents, so a fact one agent le
 
 - **MCP server** at `/mcp` with nine tools: `memory_profile`, `memory_recall`, `memory_remember`, `memory_forget`, `memory_verify` (confirm a fact still holds, or retire it), `memory_timeline`, `memory_search_docs`, `memory_delta` (what was added or retired since a time), and `memory_context_pack` (profile, pinned `open_handoffs`, top memories, recent episodes, and up to three facts unchecked for 30+ days under `to_verify`, in one call for session start).
 - **Cross-agent handoffs**: save unfinished follow-ups with `kind="handoff"` and retire them with `memory_forget` (or one click on the dashboard) once resolved; `memory_context_pack` pins active handoffs ahead of general facts.
+- **One spelling per scope**: every read and write lowercases a prefixed scope and folds it into an existing scope with the same name key, so `project:BandarTracker` and `project:bandartracker` both land in `project:bandar-tracker`. The dashboard lists remaining look-alike scopes (`project:bandar` next to `project:bandar-tracker`) with a Merge button backed by `POST /api/v1/scopes/merge`.
 - **Scope hints**: when `recall` or `context_pack` targets a scope that holds no memories of its own, the reply carries `scope_hint` naming look-alike scopes (`project:bandar` → `project:bandar-tracker`), since such a recall otherwise falls back to global without saying so.
 - **Provenance and freshness**: `remember` takes a `source`; `recall` returns each fact's `age_days`, the scope's `newest_in_scope`, and with `include_superseded` the replaced facts and why they were retired.
 - **Skill sources**: GitHub repos of `SKILL.md` files are cloned and indexed as `kind=skill` memories in the `skills-archive` scope, with one-click updates on the dashboard. Bulk kinds (`skill`, `doc_chunk`) stay out of default `memory_recall` unless `kinds` names them or `scope` is `skills-archive`.
@@ -40,6 +41,20 @@ For Antigravity (`hooks.json`), the same script auto-detects the `SessionStart` 
   "memory-core-brief": {
     "SessionStart": [
       { "type": "command", "command": "python3 /path/to/memory-core/hooks/session_context.py", "timeout": 10 }
+    ]
+  }
+}
+```
+
+## Git baton
+
+`hooks/session_end.py` runs at session end and reads only git, with no LLM involved. When the checkout has uncommitted changes to tracked files or commits that are on no remote, it saves one `kind=handoff` memory in the repo scope, such as "A session on macbook ended on branch feat/x at abc1234 with 2 uncommitted file(s) (server.py, usage.py) and 1 commit(s) on no remote." The baton is tagged `auto-git`, `branch:<name>`, and `checkout:<host>:<hash>`. Each later session end replaces it, and once the branch is clean and pushed, the session-end or session-start hook on the same checkout retires it. A hook never touches batons from another checkout, so a clean clone on a second machine leaves the first machine's baton in place. Untracked files are named in a baton but never cause one. Wire it next to the brief:
+
+```json
+{
+  "hooks": {
+    "SessionEnd": [
+      { "hooks": [ { "type": "command", "command": "python3 /path/to/memory-core/hooks/session_end.py", "timeout": 15 } ] }
     ]
   }
 }
