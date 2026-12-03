@@ -5,7 +5,8 @@ Asks $MEMORY_CORE_URL (with $MEMORY_CORE_TOKEN) for the repo scope's context pac
 compact startup brief containing open cross-agent handoffs, top repo memories, facts due for a
 30-day check (memory_verify), and look-alike scopes when the repo's own scope is empty. Git batons
 (git_baton.py) this checkout left on its current branch are retired instead of shown once that
-branch is clean and pushed. Prints nothing when nothing needs attention.
+branch is clean and pushed, and any baton whose commit already landed in the remote default branch
+is retired too. Prints nothing when nothing needs attention.
 
 Stdlib only. It never fails the session: every error ends in a quiet exit 0.
 """
@@ -99,21 +100,32 @@ def render(scope: str, pack: Dict[str, Any], host: Optional[str] = None) -> str:
     return "\n".join([f"memory-core ({scope}):", *lines])[:MAX_CONTEXT_CHARS]
 
 
+def _retire_reason(cwd: str, handoff: Dict[str, Any], state: Dict[str, Any], ref: Optional[str]) -> Optional[str]:
+    """Why a git baton is resolved (its own branch is clean, or its commit landed in ref), or None."""
+    if git_baton.is_clean(state) and git_baton.is_own_baton(handoff, state):
+        return git_baton.clean_reason(state["branch"])
+    sha = git_baton.baton_commit(handoff)
+    if sha and ref and git_baton.landed_in(cwd, sha, ref):
+        return git_baton.merged_reason(sha, ref)
+    return None
+
+
 def retire_clean_batons(cwd: str, pack: Dict[str, Any], forget: Callable[[int, str], Any]) -> Dict[str, Any]:
-    """The pack without this branch's git batons when the branch is now clean and pushed (retiring them)."""
+    """The pack without resolved git batons, retiring each: this branch's once it is clean and pushed,
+    and any baton whose commit already landed in the remote default branch."""
     handoffs = pack.get("open_handoffs") or []
     if not any(git_baton.BATON_TAG in (h.get("tags") or []) for h in handoffs):
         return pack
     state = git_baton.git_state(cwd)
-    if not git_baton.is_clean(state):
-        return pack
+    ref = git_baton.default_branch_ref(cwd)
     kept = []
     for h in handoffs:
-        if not git_baton.is_own_baton(h, state):
+        reason = _retire_reason(cwd, h, state, ref)
+        if reason is None:
             kept.append(h)
             continue
         try:
-            forget(h["id"], git_baton.clean_reason(state["branch"]))
+            forget(h["id"], reason)
         except OSError:  # unreachable server: keep showing the baton rather than hide it unretired
             kept.append(h)
     return {**pack, "open_handoffs": kept}

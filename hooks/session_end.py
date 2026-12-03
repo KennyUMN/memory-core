@@ -62,7 +62,7 @@ def run(stdin_text: str, env: dict, post: Optional[Post] = None, fetch: Optional
         post(url, token, "/api/v1/forget", {"id": m["id"], "reason": git_baton.REPLACED_REASON})
     # Batons for other branches share this wording, so near-duplicate skipping must stay off.
     post(url, token, "/api/v1/remember", {
-        "facts": [text], "kind": "handoff", "scope": scope, "tags": git_baton.baton_tags(state),
+        "facts": [text], "kind": "handoff", "scope": scope, "tags": git_baton.baton_tags(state) + git_baton.commit_tags(state),
         "source": f"git:{state['branch']}@{state['sha']}", "dedup": False,
     })
     return "saved"

@@ -4,9 +4,12 @@ A baton is one kind=handoff memory tagged "auto-git", "branch:<name>", and "chec
 hooks/session_end.py writes or replaces it when a session ends with uncommitted changes to tracked
 files or commits on no remote, and both hooks retire it once that branch is clean and pushed. A hook
 only replaces or retires batons from its own checkout, so a clean clone on another machine never
-hides work left on this one. Untracked files are named in a baton but never cause one. Stdlib only.
+hides work left on this one. The one exception is a baton with no uncommitted files whose commit
+is already in the remote default branch: session start retires it from any checkout, since that
+work has landed. Untracked files are named in a baton but never cause one. Stdlib only.
 """
 import hashlib
+import re
 import socket
 import subprocess
 from typing import Any, Dict, List, Optional
@@ -18,6 +21,12 @@ MAX_PATH_CHARS = 60
 # database.py classifies retired batons by these phrases for the dashboard's closure count.
 REPLACED_REASON = "replaced by a newer git baton"
 CLEAN_REASON_SUFFIX = "is clean and pushed"
+MERGED_REASON_MARK = "is merged into"
+COMMIT_TAG_PREFIX = "commit:"
+DEFAULT_BRANCH_REFS = ("origin/main", "origin/master")
+# Batons written before the commit tag existed name their commit as "... on branch X at <sha> with ...".
+TEXT_COMMIT = re.compile(r" at ([0-9a-f]{7,40}) with ")
+UNCOMMITTED_MARK = "uncommitted file"
 
 
 def _git(cwd: str, *args: str) -> Optional[str]:
@@ -51,6 +60,42 @@ def this_host() -> str:
 
 def clean_reason(branch: str) -> str:
     return f"branch {branch} {CLEAN_REASON_SUFFIX}"
+
+
+def merged_reason(sha: str, ref: str) -> str:
+    return f"commit {sha} {MERGED_REASON_MARK} {ref}"
+
+
+def commit_tags(state: Dict[str, Any]) -> List[str]:
+    """A commit tag for a baton whose only leftover work is commits, so landing them resolves it."""
+    return [] if state["dirty"] or state["sha"] == "no-commits" else [f"{COMMIT_TAG_PREFIX}{state['sha']}"]
+
+
+def baton_commit(memory: Dict[str, Any]) -> Optional[str]:
+    """The commit a git baton resolves with, or None when it also holds uncommitted files."""
+    tags = memory.get("tags") or []
+    if BATON_TAG not in tags:
+        return None
+    tagged = next((t[len(COMMIT_TAG_PREFIX):] for t in tags if t.startswith(COMMIT_TAG_PREFIX)), None)
+    if tagged:
+        return tagged
+    content = memory.get("content") or ""
+    match = TEXT_COMMIT.search(content)
+    return match.group(1) if match and UNCOMMITTED_MARK not in content else None
+
+
+def default_branch_ref(cwd: str) -> Optional[str]:
+    """The remote default branch as already fetched (no network), e.g. origin/main."""
+    head = _git(cwd, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD")
+    candidates = ((head,) if head else ()) + DEFAULT_BRANCH_REFS
+    return next((ref for ref in candidates if _git(cwd, "rev-parse", "--verify", "-q", ref)), None)
+
+
+def landed_in(cwd: str, sha: str, ref: str) -> bool:
+    """True when sha exists in this clone and is reachable from ref; unknown commits count as not landed."""
+    if _git(cwd, "cat-file", "-e", f"{sha}^{{commit}}") is None:
+        return False
+    return _git(cwd, "merge-base", "--is-ancestor", sha, ref) is not None
 
 
 def baton_host(memory: Dict[str, Any]) -> Optional[str]:
