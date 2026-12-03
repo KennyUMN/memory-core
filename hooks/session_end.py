@@ -18,9 +18,12 @@ from typing import Any, Callable, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import git_baton  # noqa: E402
+import recall_use  # noqa: E402
 from session_context import REQUEST_TIMEOUT, _extract_cwd, api, project_scope  # noqa: E402
 
 BROWSE_LIMIT = 50
+MAX_USED_IDS = 100
+SESSION_ID_CHARS = 128
 
 Get = Callable[[str, str, str], Dict[str, Any]]
 Post = Callable[[str, str, str, dict], Dict[str, Any]]
@@ -68,11 +71,33 @@ def run(stdin_text: str, env: dict, post: Optional[Post] = None, fetch: Optional
     return "saved"
 
 
+def report_use(stdin_text: str, env: dict, post: Optional[Post] = None) -> str:
+    """Tell the server which injected memories this session acted on; returns what was sent ("" when nothing)."""
+    post = post or api
+    url, token = env.get("MEMORY_CORE_URL"), env.get("MEMORY_CORE_TOKEN")
+    payload = json.loads(stdin_text or "{}")
+    path = payload.get("transcript_path")
+    if not (url and token and path and Path(path).is_file()):
+        return ""
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        used, injected = recall_use.used_ids(fh)
+    if not injected:
+        return ""
+    post(url, token, "/api/v1/used", {"ids": used[:MAX_USED_IDS], "injected": len(injected),
+                                      "session_id": str(payload.get("session_id") or "")[:SESSION_ID_CHARS]})
+    return f"used {len(used)} of {len(injected)}"
+
+
 def main() -> int:
+    stdin_text = sys.stdin.read()
     try:
-        run(sys.stdin.read(), dict(os.environ))
+        run(stdin_text, dict(os.environ))
     except Exception as exc:  # a baton is best effort and must never fail the session
         print(f"memory-core baton skipped: {exc!r}", file=sys.stderr)
+    try:
+        report_use(stdin_text, dict(os.environ))
+    except Exception as exc:  # usage reporting is best effort too
+        print(f"memory-core use report skipped: {exc!r}", file=sys.stderr)
     return 0
 
 
