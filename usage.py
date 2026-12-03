@@ -11,7 +11,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from database import MemoryDatabase, recall_excluded_kinds, redact_secrets
+from database import MemoryDatabase, canonical_scope, recall_excluded_kinds, redact_secrets
 
 log = logging.getLogger("memory-core.usage")
 
@@ -22,6 +22,9 @@ current_source = contextvars.ContextVar("current_source", default="direct")
 CHARS_PER_TOKEN = 4
 CONFIDENT_SIM = 0.40
 RECALL_TYPES = ("recall", "search_docs", "context_pack")
+ACTIVE_WINDOW_DAYS = 14
+ACTIVE_PROJECTS_LIMIT = 5
+PROJECT_PREFIX = "project:"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -125,6 +128,30 @@ class LoggedDatabase(MemoryDatabase):
             detail={"degraded": "bm25_only"} if query_embedding is None else None,
         )
         return results
+
+    def active_projects(self, days: int = ACTIVE_WINDOW_DAYS, limit: int = ACTIVE_PROJECTS_LIMIT) -> List[str]:
+        """Project names with the most memory traffic in the last `days`, busiest first.
+
+        Old events keep the scope spelling they were logged with, so look-alikes are folded into
+        their canonical scope before counting."""
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT scope, COUNT(*) n FROM events WHERE ts >= ? AND scope LIKE ? GROUP BY scope",
+                (since, PROJECT_PREFIX + "%")).fetchall()
+        counts = self.scope_counts()
+        totals: Dict[str, int] = {}
+        for r in rows:
+            scope = canonical_scope(r["scope"], counts)
+            totals[scope] = totals.get(scope, 0) + r["n"]
+        ranked = sorted(totals, key=lambda s: (-totals[s], s))[:limit]
+        return [s[len(PROJECT_PREFIX):] for s in ranked]
+
+    def get_profile(self) -> Dict[str, str]:
+        """The stored profile, with active_projects derived from recent traffic instead of a hand-set value."""
+        profile = super().get_profile()
+        active = self.active_projects()
+        return {**profile, "active_projects": ", ".join(active)} if active else profile
 
     def log_context_pack(self, *, scope=None, k=None, ids=(), served_chars=0, latency_ms=0.0,
                          open_handoffs=0, to_verify=0) -> None:

@@ -736,3 +736,27 @@ def test_weak_queries_leave_out_automatic_hook_recalls(tmp_path):
             current_source.reset(token)
     weak = [w["query"] for w in db.usage_stats(days=30)["weak_queries"]]
     assert weak == ["deliberate gap"]
+
+
+def test_active_projects_come_from_recent_traffic_with_look_alikes_folded(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    db = LoggedDatabase(tmp_path / "test_active.db")
+    db.remember(facts=["bandar fact"], embeddings=[make_embedding(1)], scope="project:bandar-tracker")
+    db.set_profile("active_projects", "stale-hand-set-value")
+    db.set_profile("owner", "Kenny")
+    for scope, n in (("project:bandar-tracker", 2), ("project:BandarTracker", 2), ("project:memory-core", 3),
+                     ("global", 9)):
+        for _ in range(n):
+            db._log("recall", scope=scope, query="q")
+    old = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    with db._get_conn() as conn:
+        conn.execute("INSERT INTO events (ts, type, agent, source, scope) VALUES (?, 'recall', 'a', 'rest', ?)",
+                     (old, "project:ancient"))
+    assert db.active_projects() == ["bandar-tracker", "memory-core"]
+    assert db.get_profile() == {"owner": "Kenny", "active_projects": "bandar-tracker, memory-core"}
+
+
+def test_profile_keeps_stored_active_projects_without_recent_traffic(tmp_path):
+    db = LoggedDatabase(tmp_path / "test_quiet.db")
+    db.set_profile("active_projects", "hand-set")
+    assert db.get_profile() == {"active_projects": "hand-set"}

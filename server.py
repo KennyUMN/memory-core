@@ -23,6 +23,8 @@ import os
 import skills
 
 MAX_FACTS, MAX_FACT_CHARS, MAX_K, MAX_QUERY_CHARS = 100, 20000, 50, 2000
+MAX_PROFILE_KEY_CHARS, MAX_PROFILE_VALUE_CHARS = 64, 2000
+DERIVED_PROFILE_KEY = "active_projects"
 MAX_SOURCE_CHARS = 500
 PACK_EPISODES = 5
 PACK_TO_VERIFY = 3
@@ -237,9 +239,26 @@ def resource_profile() -> str:
     return "\n".join(f"{k}: {v}" for k, v in prof.items())
 
 @mcp.tool()
-def memory_profile() -> Dict[str, str]:
-    """Retrieve the core profile, preferences, and active project settings."""
+def memory_profile(key: Optional[str] = None, value: Optional[str] = None) -> Dict[str, str]:
+    """Retrieve the core profile (owner, preferences, active_projects), or set one key first.
+
+    active_projects is derived from the last 14 days of memory traffic, so it cannot be set.
+    Args:
+        key: Profile key to set, such as 'role' or 'timezone'; omit to only read
+        value: New value for key (secrets are redacted before storage)
+    """
+    if key is not None:
+        set_profile_entry(key, value)
     return db.get_profile()
+
+
+def set_profile_entry(key: str, value: Optional[str]) -> None:
+    key = key.strip()
+    if not key or value is None or not value.strip():
+        raise ValueError("profile key and value must both be non-empty")
+    if key == DERIVED_PROFILE_KEY:
+        raise ValueError(f"{DERIVED_PROFILE_KEY} is derived from recent activity and cannot be set")
+    db.set_profile(key[:MAX_PROFILE_KEY_CHARS], value.strip()[:MAX_PROFILE_VALUE_CHARS])
 
 @mcp.tool()
 async def memory_recall(
@@ -550,7 +569,10 @@ def get_profile_api(agent: str = Depends(verify_token)):
 
 @app.post("/api/v1/profile")
 def set_profile_api(req: ProfileRequest, agent: str = Depends(verify_token)):
-    db.set_profile(req.key, req.value)
+    try:
+        set_profile_entry(req.key, req.value)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     return {"status": "ok", "key": req.key}
 
 async def save_facts(facts: List[str], *, kind: str, scope: str, source: Optional[Dict[str, Any]],

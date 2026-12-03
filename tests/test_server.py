@@ -510,3 +510,21 @@ async def test_context_pack_pins_open_handoffs_supports_repo_only_and_logs_hits(
     assert hits[h_id]["hits"] == 1 and hits[f_id]["hits"] == 1
     assert g_id not in hits
     assert real.events(type_="context_pack")["total"] == 1
+
+
+async def test_memory_profile_sets_a_key_and_rejects_the_derived_one(fake_db):
+    from server import memory_profile
+    assert memory_profile(key=" role ", value=" student ") == {"role": "student"}
+    for key, value in (("active_projects", "x"), ("role", "  "), ("", "x"), ("role", None)):
+        with pytest.raises(ValueError):
+            memory_profile(key=key, value=value)
+    assert fake_db.profiles == {"role": "student"}
+
+
+async def test_profile_api_rejects_setting_active_projects(fake_db):
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        bad = await client.post("/api/v1/profile", json={"key": "active_projects", "value": "x"}, headers=AUTH_HEADER)
+        ok = await client.post("/api/v1/profile", json={"key": "role", "value": "student"}, headers=AUTH_HEADER)
+    assert bad.status_code == 422 and ok.status_code == 200
+    assert fake_db.profiles == {"role": "student"}
