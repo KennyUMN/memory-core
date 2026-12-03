@@ -319,6 +319,20 @@ async def test_recall_api_falls_back_to_bm25_when_embedder_fails(fake_db, monkey
     assert fake_db.recall_calls[0]["query_embedding"] is None
 
 
+async def test_recall_source_header_labels_hook_traffic_and_ignores_unknown_values(fake_db, monkeypatch):
+    async def no_embedding(query, **kwargs):
+        raise EmbeddingError("off")
+
+    monkeypatch.setattr(server.embedder, "embed_query", no_embedding)
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        for value in ("hook", "dashboard-admin", None):
+            headers = {**AUTH_HEADER, **({"X-Memory-Source": value} if value else {})}
+            resp = await client.post("/api/v1/recall", json={"query": "q"}, headers=headers)
+            assert resp.status_code == 200
+    assert [c["current_source"] for c in fake_db.recall_calls] == ["hook", "rest", "rest"]
+
+
 async def test_lifespan_starts_and_cancels_cleanly(monkeypatch):
     aclose_called = False
 

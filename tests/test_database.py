@@ -723,3 +723,16 @@ def test_open_handoffs_repo_first_recent_and_context_pack_hits(tmp_path):
     assert stats["per_day"][-1]["recall"] == 1
     never_ids = {m["id"] for m in stats["never_recalled"]}
     assert handoff_id not in never_ids and repo_fact not in never_ids
+
+
+def test_weak_queries_leave_out_automatic_hook_recalls(tmp_path):
+    from usage import current_source
+    db = LoggedDatabase(tmp_path / "test_weak_hook.db")
+    for source, query in (("rest", "deliberate gap"), ("hook", "chit-chat prompt")):
+        token = current_source.set(source)
+        try:
+            db._log("recall", scope="project:app", query=query, k=3, top_score=0.1)
+        finally:
+            current_source.reset(token)
+    weak = [w["query"] for w in db.usage_stats(days=30)["weak_queries"]]
+    assert weak == ["deliberate gap"]

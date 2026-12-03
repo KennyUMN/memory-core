@@ -519,7 +519,12 @@ async def embedding_unavailable(_: Request, exc: Exception):
 async def supersede_conflict(_: Request, exc: SupersedeError):
     return JSONResponse({"detail": str(exc)}, status_code=409)
 
-async def verify_token(authorization: Optional[str] = Header(None)) -> str:
+# Callers may label automatic traffic so usage stats can tell it apart from deliberate agent calls.
+TRAFFIC_SOURCES = {"hook"}
+
+
+async def verify_token(authorization: Optional[str] = Header(None),
+                       x_memory_source: Optional[str] = Header(None)) -> str:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -532,7 +537,7 @@ async def verify_token(authorization: Optional[str] = Header(None)) -> str:
             detail="Unauthorized token"
         )
     current_agent.set(TOKENS[token])
-    current_source.set("rest")
+    current_source.set(x_memory_source if x_memory_source in TRAFFIC_SOURCES else "rest")
     return TOKENS[token]
 
 @app.get("/health")

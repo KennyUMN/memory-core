@@ -46,6 +46,20 @@ For Antigravity (`hooks.json`), the same script auto-detects the `SessionStart` 
 }
 ```
 
+## Prompt recall
+
+`hooks/prompt_recall.py` runs on Claude Code's `UserPromptSubmit`, so agents get the facts that match a prompt without deciding to call `memory_recall`. It recalls in the repo scope (global facts included) and injects at most three facts whose cross-encoder `rerank_score` is at least 0.5, falling back to cosine similarity of 0.5 when the reranker is off. Facts already injected earlier in the session are not repeated, and prompts under 20 characters or starting with `/` are skipped. Requests carry `X-Memory-Source: hook`, so these automatic recalls stay out of the dashboard's weak-query list. Like the brief, it prints nothing when nothing matches and always exits 0.
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "command": "python3 /path/to/memory-core/hooks/prompt_recall.py", "timeout": 5 } ] }
+    ]
+  }
+}
+```
+
 ## Git baton
 
 `hooks/session_end.py` runs at session end and reads only git, with no LLM involved. When the checkout has uncommitted changes to tracked files or commits that are on no remote, it saves one `kind=handoff` memory in the repo scope, such as "A session on macbook ended on branch feat/x at abc1234 with 2 uncommitted file(s) (server.py, usage.py) and 1 commit(s) on no remote." The baton is tagged `auto-git`, `branch:<name>`, and `checkout:<host>:<hash>`. Each later session end replaces it, and once the branch is clean and pushed, the session-end or session-start hook on the same checkout retires it. A hook never touches batons from another checkout, so a clean clone on a second machine leaves the first machine's baton in place. Untracked files are named in a baton but never cause one. The startup brief labels a baton written on another host ("WIP on laptop: continue it there or coordinate; do not redo it here"), and the dashboard's Git batons list counts how many were closed (branch clean and pushed), replaced, dismissed by hand, or are still open. Wire it next to the brief:

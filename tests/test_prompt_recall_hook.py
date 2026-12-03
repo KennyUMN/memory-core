@@ -1,0 +1,136 @@
+import importlib.util
+import io
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+HOOK_PATH = Path(__file__).resolve().parent.parent / "hooks" / "prompt_recall.py"
+spec = importlib.util.spec_from_file_location("prompt_recall", HOOK_PATH)
+hook = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hook)
+
+SCOPE = "project:demo"
+ENV = {"MEMORY_CORE_URL": "http://memory.test:8420", "MEMORY_CORE_TOKEN": "t"}
+PROMPT = "deploy the dashboard to the homeserver please"
+RELEVANT = {"id": 1, "scope": "global", "content": "Homeserver Tailscale IP is 100.69.70.66.",
+            "similarity": 0.52, "rerank_score": 0.93}
+NOISE = {"id": 2, "scope": SCOPE, "content": "next-up run 3 proposed five ideas.",
+         "similarity": 0.44, "rerank_score": 0.001}
+
+
+def git_repo(tmp_path):
+    repo = tmp_path / "demo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    return repo
+
+
+def stdin(cwd, prompt=PROMPT, session_id="s1"):
+    return json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": session_id,
+                       "cwd": str(cwd), "prompt": prompt})
+
+
+def fake_call(results, calls=None):
+    def call(url, token, body):
+        if calls is not None:
+            calls.append(body)
+        return {"scope": body["scope"], "results": results}
+    return call
+
+
+def test_is_confident_gates_on_rerank_score_not_similarity():
+    assert hook.is_confident(RELEVANT)
+    assert not hook.is_confident(NOISE)
+    assert hook.is_confident({"similarity": 0.6})
+    assert not hook.is_confident({"similarity": 0.44})
+    assert not hook.is_confident({})
+
+
+def test_run_injects_confident_facts_as_data(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    calls = []
+    text = hook.run(stdin(git_repo(tmp_path)), ENV, fake_call([RELEVANT, NOISE], calls))
+    assert calls == [{"query": PROMPT, "scope": SCOPE, "k": hook.RECALL_K}]
+    assert "#1 [global] Homeserver Tailscale IP" in text and "#2" not in text
+    assert text.index(hook.DATA_NOTICE) < text.index("#1")
+
+
+def test_run_is_silent_when_nothing_is_confident(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    assert hook.run(stdin(git_repo(tmp_path)), ENV, fake_call([NOISE])) == ""
+
+
+def test_run_does_not_repeat_facts_within_a_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    repo = git_repo(tmp_path)
+    assert "#1" in hook.run(stdin(repo), ENV, fake_call([RELEVANT]))
+    assert hook.run(stdin(repo), ENV, fake_call([RELEVANT])) == ""
+    assert "#1" in hook.run(stdin(repo, session_id="s2"), ENV, fake_call([RELEVANT]))
+
+
+def test_run_skips_short_prompts_slash_commands_and_missing_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    repo = git_repo(tmp_path)
+    calls = []
+    for prompt in ("lanjut", "/next-up find ideas for this repo", "   "):
+        assert hook.run(stdin(repo, prompt=prompt), ENV, fake_call([RELEVANT], calls)) == ""
+    assert hook.run(stdin(repo), {}, fake_call([RELEVANT], calls)) == ""
+    assert hook.run(stdin(tmp_path), ENV, fake_call([RELEVANT], calls)) == ""  # not a git repo
+    assert calls == []
+
+
+def test_unsafe_session_id_disables_the_seen_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    repo = git_repo(tmp_path)
+    for _ in range(2):
+        assert "#1" in hook.run(stdin(repo, session_id="../../etc/x"), ENV, fake_call([RELEVANT]))
+    assert not (tmp_path / "seen").exists()
+
+
+def test_query_is_clipped(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    calls = []
+    hook.run(stdin(git_repo(tmp_path), prompt="x" * 5000), ENV, fake_call([], calls))
+    assert len(calls[0]["query"]) == hook.MAX_QUERY_CHARS
+
+
+def test_main_exits_zero_and_prints_nothing_when_server_is_unreachable(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    monkeypatch.setenv("MEMORY_CORE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("MEMORY_CORE_TOKEN", "t")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(stdin(git_repo(tmp_path))))
+    assert hook.main() == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_main_emits_user_prompt_submit_context(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    monkeypatch.setattr(hook, "recall", fake_call([RELEVANT]))
+    monkeypatch.setenv("MEMORY_CORE_URL", ENV["MEMORY_CORE_URL"])
+    monkeypatch.setenv("MEMORY_CORE_TOKEN", "t")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(stdin(git_repo(tmp_path))))
+    assert hook.main() == 0
+    out = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert out["hookEventName"] == "UserPromptSubmit" and "#1" in out["additionalContext"]
+
+
+def test_recall_request_is_labeled_as_hook_traffic(monkeypatch):
+    seen = {}
+
+    class Reply(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(req, timeout):
+        seen["headers"] = {k.lower(): v for k, v in req.header_items()}
+        seen["url"] = req.full_url
+        return Reply(b'{"results": []}')
+
+    monkeypatch.setattr(hook.urllib.request, "urlopen", fake_urlopen)
+    hook.recall("http://memory.test:8420/", "t", {"query": "q"})
+    assert seen["url"] == "http://memory.test:8420/api/v1/recall"
+    assert seen["headers"]["x-memory-source"] == "hook"

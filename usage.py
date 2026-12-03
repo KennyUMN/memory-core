@@ -217,7 +217,8 @@ class LoggedDatabase(MemoryDatabase):
                     ORDER BY id LIMIT 20""")]
             weak = [dict(r) for r in conn.execute(
                 """SELECT ts, agent, scope, query, top_score FROM events
-                   WHERE type = 'recall' AND (top_score IS NULL OR top_score < ?) AND ts >= ?
+                   WHERE type = 'recall' AND source != 'hook'
+                     AND (top_score IS NULL OR top_score < ?) AND ts >= ?
                    ORDER BY id DESC LIMIT 10""", (CONFIDENT_SIM, since))]
 
         return {
