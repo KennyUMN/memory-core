@@ -131,6 +131,9 @@ class FakeDatabase:
         })
         return [{"id": 10, "content": "chunk text"}]
 
+    def pending_embeddings(self) -> int:
+        return len(self.missing)
+
     def missing_embeddings(self, limit: int = 32, exclude_ids=()) -> List[Tuple[int, str]]:
         return [m for m in self.missing if m[0] not in exclude_ids][:limit]
 
@@ -224,7 +227,8 @@ async def test_backfill_embeddings_once_fills_missing(fake_db, monkeypatch):
     fake_db.missing = [(42, "unembedded text 1"), (43, "unembedded text 2")]
     dummy_vecs = [[0.5] * 1024, [0.6] * 1024]
 
-    async def mock_embed(texts):
+    async def mock_embed(texts, background=False):
+        assert background
         assert texts == ["unembedded text 1", "unembedded text 2"]
         return dummy_vecs
 
@@ -243,7 +247,7 @@ async def test_backfill_skips_quietly_when_circuit_open(fake_db, monkeypatch):
 
     embed_called = False
 
-    async def mock_embed(texts):
+    async def mock_embed(texts, background=False):
         nonlocal embed_called
         embed_called = True
         return [[0.1] * 1024]
@@ -260,7 +264,7 @@ async def test_backfill_skips_quietly_when_circuit_open(fake_db, monkeypatch):
 async def test_backfill_error_handling_never_crashes(fake_db, monkeypatch):
     fake_db.missing = [(1, "text")]
 
-    async def mock_embed_error(texts):
+    async def mock_embed_error(texts, background=False):
         raise httpx.ReadTimeout("Timeout reading embedding response")
 
     monkeypatch.setattr(server.embedder, "embed_passages", mock_embed_error)
@@ -367,7 +371,7 @@ async def test_backfill_sets_aside_rows_the_embedder_rejects(fake_db, monkeypatc
     monkeypatch.setattr(server, "backfill_rejected", set())
     monkeypatch.setattr(server.embedder, "_circuit_open_until", 0.0)
 
-    async def embed(texts):
+    async def embed(texts, background=False):
         if "too long" in texts:
             raise http_error(413)
         return [[0.1] * 1024 for _ in texts]
@@ -528,3 +532,38 @@ async def test_profile_api_rejects_setting_active_projects(fake_db):
         ok = await client.post("/api/v1/profile", json={"key": "role", "value": "student"}, headers=AUTH_HEADER)
     assert bad.status_code == 422 and ok.status_code == 200
     assert fake_db.profiles == {"role": "student"}
+
+
+async def test_health_reports_degraded_search_while_queries_cannot_be_embedded(fake_db, monkeypatch):
+    fake_db.missing = [(5, "waiting"), (6, "also waiting")]
+    monkeypatch.setattr(server.embedder, "_query_failing", True)
+    monkeypatch.setattr(server.embedder, "last_error", "ReadTimeout: ")
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        body = (await client.get("/health")).json()
+    assert body["status"] == "degraded"
+    assert body["embedder"]["last_error"] == "ReadTimeout: "
+    assert body["pending_embeddings"] == 2
+
+    monkeypatch.setattr(server.embedder, "_query_failing", False)
+    monkeypatch.setattr(server.embedder, "_circuit_open_until", 0.0)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        assert (await client.get("/health")).json()["status"] == "ok"
+
+
+async def test_recall_marks_keyword_only_results_as_degraded(fake_db, monkeypatch):
+    async def no_embedding(query, **kwargs):
+        raise EmbeddingError("off")
+
+    monkeypatch.setattr(server.embedder, "embed_query", no_embedding)
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        rest = (await client.post("/api/v1/recall", json={"query": "q"}, headers=AUTH_HEADER)).json()
+    assert rest["degraded"] == "bm25_only"
+    assert (await memory_recall("q"))["degraded"] == "bm25_only"
+
+    async def embedding(query, **kwargs):
+        return [0.1] * 1024
+
+    monkeypatch.setattr(server.embedder, "embed_query", embedding)
+    assert "degraded" not in await memory_recall("q")

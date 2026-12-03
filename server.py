@@ -60,8 +60,13 @@ async def embed_query_or_none(query: str) -> Optional[List[float]]:
     try:
         return await embedder.embed_query(query)
     except (httpx.HTTPError, EmbeddingError) as exc:
-        log.warning("embedding unavailable, recall degraded to BM25-only: %s", exc)
+        log.warning("embedding unavailable, recall degraded to BM25-only: %r", exc)
         return None
+
+
+def degraded_flag(q_emb: Optional[List[float]]) -> Dict[str, str]:
+    """Marks a recall that ran on keywords alone, so callers can tell a weak match from a missing vector leg."""
+    return {} if q_emb is not None else {"degraded": "bm25_only"}
 
 
 async def recall_ranked(query: str, q_emb: Optional[List[float]], k: int, **filters: Any) -> List[Dict[str, Any]]:
@@ -115,9 +120,11 @@ async def build_context_pack(scope: str, query: Optional[str], k: int,
     handoffs = await asyncio.to_thread(db.open_handoffs, scope)
     handoff_ids = {h["id"] for h in handoffs}
     has_query = bool(query and query.strip())
+    degraded: Dict[str, str] = {}
     if has_query:
         clean_q = redact_secrets(query[:MAX_QUERY_CHARS])
         q_emb = await embed_query_or_none(clean_q)
+        degraded = degraded_flag(q_emb)
         raw_memories = await recall_ranked(
             clean_q, q_emb, min(MAX_K, k + len(handoffs)),
             scope=scope, exclude_kinds=BULK_KINDS, include_global=include_global,
@@ -154,6 +161,7 @@ async def build_context_pack(scope: str, query: Optional[str], k: int,
         "recent_episodes": episodes,
         "to_verify": to_verify,
         "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope),
+        **degraded,
     }, scope)
 
 
@@ -166,7 +174,7 @@ async def embed_each(missing: List[Tuple[int, str]]) -> List[Tuple[int, List[flo
     pairs = []
     for mem_id, text in missing:
         try:
-            pairs.append((mem_id, (await embedder.embed_passages([text]))[0]))
+            pairs.append((mem_id, (await embedder.embed_passages([text], background=True))[0]))
         except httpx.HTTPStatusError as exc:
             if not is_input_rejected(exc):
                 raise
@@ -188,7 +196,7 @@ async def backfill_embeddings_once() -> int:
             return 0
 
         try:
-            embeddings = await embedder.embed_passages([text for _, text in missing])
+            embeddings = await embedder.embed_passages([text for _, text in missing], background=True)
             pairs = [(mem_id, emb) for (mem_id, _), emb in zip(missing, embeddings)]
         except httpx.HTTPStatusError as exc:
             if not is_input_rejected(exc):
@@ -202,10 +210,10 @@ async def backfill_embeddings_once() -> int:
         log.debug("Skipping backfill: circuit breaker is open")
         return 0
     except (httpx.HTTPError, EmbeddingError) as exc:
-        log.warning("Embedding backfill iteration failed: %s", exc)
+        log.warning("Embedding backfill iteration failed: %r", exc)
         return 0
     except Exception as exc:
-        log.warning("Unexpected error during embedding backfill: %s", exc)
+        log.warning("Unexpected error during embedding backfill: %r", exc)
         return 0
 
 
@@ -295,7 +303,8 @@ async def memory_recall(
         "results": results,
         "count": len(results),
         "scope": scope,
-        "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope)
+        "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope),
+        **degraded_flag(q_emb),
     }, scope)
 
 @mcp.tool()
@@ -406,7 +415,7 @@ async def memory_search_docs(
         k=k,
         query=query
     )
-    return {"results": results, "count": len(results)}
+    return {"results": results, "count": len(results), **degraded_flag(q_emb)}
 
 @mcp.tool()
 def memory_timeline(scope: str = "global", since: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -561,7 +570,10 @@ async def verify_token(authorization: Optional[str] = Header(None),
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "memory-core"}
+    """Liveness plus search quality: "degraded" means recall is running on keywords alone."""
+    embedding = embedder.status()
+    return {"status": "ok" if embedding["ok"] else "degraded", "service": "memory-core",
+            "embedder": embedding, "pending_embeddings": db.pending_embeddings()}
 
 @app.get("/api/v1/profile")
 def get_profile_api(agent: str = Depends(verify_token)):
@@ -618,7 +630,8 @@ async def recall_api(req: RecallRequest, agent: str = Depends(verify_token)):
     results = await recall_ranked(query, q_emb, req.k, scope=scope, kinds=req.kinds,
                                   include_superseded=req.include_superseded)
     return await with_scope_hint({"results": results, "count": len(results), "scope": scope,
-                                  "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope)},
+                                  "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope),
+                                  **degraded_flag(q_emb)},
                                  scope)
 
 
