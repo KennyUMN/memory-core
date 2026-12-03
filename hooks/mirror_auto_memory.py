@@ -84,7 +84,7 @@ def parse(text: str) -> Tuple[Dict[str, str], str]:
     for line in match.group(1).splitlines():
         key, sep, value = line.strip().partition(":")
         if sep and value.strip():
-            meta.setdefault(key.strip(), value.strip())
+            meta.setdefault(key.strip(), value.strip().strip("'\""))
     return meta, text[match.end():].strip()
 
 

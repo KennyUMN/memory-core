@@ -81,6 +81,7 @@ def test_parse_reads_frontmatter_and_metadata_type():
     assert meta["description"].startswith("Production deploys") and meta["type"] == "project"
     assert body.startswith("Back up first")
     assert mirror.parse("no frontmatter here") == ({}, "no frontmatter here")
+    assert mirror.parse('---\ndescription: "Quoted summary"\n---\nbody')[0]["description"] == "Quoted summary"
 
 
 def test_sync_sends_new_files_once_with_tags_and_source(home):
