@@ -7,6 +7,7 @@ from starlette.background import BackgroundTask
 from pathlib import Path
 import logging
 import re
+import time
 import httpx
 from pydantic import BaseModel, Field, StringConstraints
 from mcp.server.mcpserver import MCPServer
@@ -24,9 +25,14 @@ import skills
 MAX_FACTS, MAX_FACT_CHARS, MAX_K, MAX_QUERY_CHARS = 100, 20000, 50, 2000
 MAX_SOURCE_CHARS = 500
 PACK_EPISODES = 5
+PACK_TO_VERIFY = 3
 BACKFILL_INTERVAL = 60.0
 BACKFILL_BATCH_SIZE = 32
 DEFAULT_DELTA_LIMIT, MAX_DELTA_LIMIT = 50, 500
+CONFLICT_HINT = (
+    "Similar active memories exist in this scope; if your new fact replaces or "
+    "contradicts one, call memory_forget(id, reason) on the outdated id."
+)
 
 # Initialize embedder & DB
 embedder = EmbedderClient()
@@ -72,6 +78,12 @@ async def recall_ranked(query: str, q_emb: Optional[List[float]], k: int, **filt
     return [{**candidates[i], "rerank_score": round(score, 4)} for i, score in ranked[:k]]
 
 
+async def with_scope_hint(payload: Dict[str, Any], scope: Optional[str]) -> Dict[str, Any]:
+    """Add scope_hint when the scope holds no memories of its own (a mistyped project name, usually)."""
+    hint = await asyncio.to_thread(db.scope_hint, scope)
+    return {**payload, "scope_hint": hint} if hint else payload
+
+
 def mcp_author(agent_id: Optional[str]) -> str:
     """The token's identity, with a caller-supplied agent_id kept only as a sub-label."""
     token_agent = current_agent.get()
@@ -87,23 +99,60 @@ def source_ref(source: Optional[str]) -> Optional[Dict[str, str]]:
     return {"ref": source.strip()[:MAX_SOURCE_CHARS]}
 
 
-async def build_context_pack(scope: str, query: Optional[str], k: int) -> Dict[str, Any]:
-    """Profile, recent episodes, and the top memories for a scope in one bounded call."""
+def with_conflict_hint(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Attach a retirement nudge only when same-scope conflict candidates surfaced."""
+    return {**payload, "conflict_hint": CONFLICT_HINT} if payload.get("conflict_candidates") else payload
+
+
+async def build_context_pack(scope: str, query: Optional[str], k: int,
+                             include_global: bool = True) -> Dict[str, Any]:
+    """Profile, open handoffs, recent episodes, and the top memories for a scope in one bounded call."""
+    start = time.perf_counter()
     k = max(1, min(k, MAX_K))
-    if query and query.strip():
-        query = redact_secrets(query[:MAX_QUERY_CHARS])
-        q_emb = await embed_query_or_none(query)
-        memories = await recall_ranked(query, q_emb, k, scope=scope, exclude_kinds=BULK_KINDS)
+    scope = await asyncio.to_thread(db.resolve_scope, scope)
+    handoffs = await asyncio.to_thread(db.open_handoffs, scope)
+    handoff_ids = {h["id"] for h in handoffs}
+    has_query = bool(query and query.strip())
+    if has_query:
+        clean_q = redact_secrets(query[:MAX_QUERY_CHARS])
+        q_emb = await embed_query_or_none(clean_q)
+        raw_memories = await recall_ranked(
+            clean_q, q_emb, min(MAX_K, k + len(handoffs)),
+            scope=scope, exclude_kinds=BULK_KINDS, include_global=include_global,
+        )
+        recalled_ids = {m["id"] for m in raw_memories}
+        memories = [m for m in raw_memories if m["id"] not in handoff_ids][:k]
+        pack_ids = [h["id"] for h in handoffs if h["id"] not in recalled_ids]
+        served = sum(len(h["content"]) for h in handoffs if h["id"] not in recalled_ids)
     else:
-        memories = await asyncio.to_thread(db.recent, scope, None, k)
-    episodes = await asyncio.to_thread(db.recent, scope, ["episode"], PACK_EPISODES)
-    return {
+        raw_memories = await asyncio.to_thread(db.recent, scope, None, k + len(handoffs), include_global)
+        memories = [m for m in raw_memories if m["id"] not in handoff_ids][:k]
+        pack_ids = [h["id"] for h in handoffs] + [m["id"] for m in memories]
+        served = sum(len(h["content"]) for h in handoffs) + sum(len(m["content"]) for m in memories)
+
+    episodes = await asyncio.to_thread(db.recent, scope, ["episode"], PACK_EPISODES, include_global)
+    to_verify = await asyncio.to_thread(db.needs_check, scope, PACK_TO_VERIFY)
+    log_pack = getattr(db, "log_context_pack", None)
+    if log_pack is not None and pack_ids:
+        await asyncio.to_thread(
+            log_pack,
+            scope=scope,
+            k=k,
+            ids=pack_ids,
+            served_chars=served,
+            latency_ms=(time.perf_counter() - start) * 1000,
+            open_handoffs=len(handoffs),
+            to_verify=len(to_verify),
+        )
+    return await with_scope_hint({
         "scope": scope,
         "profile": await asyncio.to_thread(db.get_profile),
+        "open_handoffs": handoffs,
         "memories": memories,
         "recent_episodes": episodes,
+        "to_verify": to_verify,
         "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope),
-    }
+    }, scope)
 
 
 # Memory ids the embedder rejected as input; skipped until restart so one bad row cannot stall the queue.
@@ -200,11 +249,13 @@ async def memory_recall(
     k: int = 8,
     include_superseded: bool = False
 ) -> Dict[str, Any]:
-    """Recall relevant facts, episodes, procedures, or document chunks.
+    """Recall relevant facts, episodes, procedures, handoffs, or document chunks.
     Performs hybrid BM25 + Vector search fused with Reciprocal Rank Fusion (RRF),
     then reorders the top candidates with a cross-encoder reranker when one is configured.
+    Skips bulk kinds ('skill', 'doc_chunk') unless kinds names them or scope is 'skills-archive'.
     Each result carries age_days; newest_in_scope shows how fresh this scope's memory is.
-    
+    When the scope holds no memories of its own, scope_hint names look-alike scopes to retry with.
+
     Args:
         query: The search query or question
         scope: Target scope ('global', 'project:<name>', 'agent:<name>', or 'all')
@@ -216,16 +267,17 @@ async def memory_recall(
         return {"results": [], "count": 0}
     
     query, k = redact_secrets(query[:MAX_QUERY_CHARS]), max(1, min(k, MAX_K))
+    scope = await asyncio.to_thread(db.resolve_scope, scope)
     # Generate query embedding with task instruction
     q_emb = await embed_query_or_none(query)
     results = await recall_ranked(query, q_emb, k, scope=scope, kinds=kinds,
                                   include_superseded=include_superseded)
-    return {
+    return await with_scope_hint({
         "results": results,
         "count": len(results),
         "scope": scope,
         "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope)
-    }
+    }, scope)
 
 @mcp.tool()
 async def memory_remember(
@@ -237,12 +289,13 @@ async def memory_remember(
     agent_id: Optional[str] = None,
     source: Optional[str] = None
 ) -> Dict[str, Any]:
-    """Remember one or more atomic, standalone facts or procedures.
+    """Remember one or more atomic, standalone facts, handoffs, or procedures.
     Duplicates at similarity >= 0.90 in the same scope are skipped (not inserted) and reported. Redacts secrets automatically.
+    Returns conflict_candidates when active memories in the same scope score 0.62-0.89 similarity so outdated facts can be retired.
     
     Args:
         facts: List of short standalone sentences (one fact per string)
-        kind: Kind of memory ('fact', 'procedure', 'episode', 'core')
+        kind: Kind of memory ('fact', 'handoff', 'procedure', 'episode', 'core')
         scope: Context scope ('global', 'project:<name>', etc.)
         supersedes: Optional ID of an older fact being replaced
         tags: Optional category tags
@@ -250,7 +303,7 @@ async def memory_remember(
         source: Where the fact came from (URL, file path, commit, or "user said"), kept as provenance
     """
     if not facts:
-        return {"saved_ids": [], "near_duplicates": [], "count": 0}
+        return {"saved_ids": [], "near_duplicates": [], "conflict_candidates": [], "count": 0}
     too_long = [i for i, f in enumerate(facts[:MAX_FACTS]) if len(f) > MAX_FACT_CHARS]
     if too_long:
         raise ToolError(f"facts {too_long} exceed {MAX_FACT_CHARS} characters; split them into atomic facts")
@@ -277,7 +330,7 @@ async def memory_remember(
     )
     if embedding_failed:
         res["embedding_pending"] = True
-    return res
+    return with_conflict_hint(res)
 
 @mcp.tool()
 def memory_forget(id: int, reason: str = "") -> Dict[str, Any]:
@@ -289,6 +342,26 @@ def memory_forget(id: int, reason: str = "") -> Dict[str, Any]:
     """
     success = db.forget(memory_id=id, reason=reason)
     return {"id": id, "retired": success, "reason": reason}
+
+@mcp.tool()
+def memory_verify(id: int, ok: bool = True, note: str = "") -> Dict[str, Any]:
+    """Record whether a memory still holds after you checked it against the code or system.
+    Call it on items from memory_context_pack's to_verify list, and whenever a recalled fact is confirmed or contradicted.
+
+    Args:
+        id: Memory ID you checked
+        ok: True if the fact is still correct (stamps verified_at); False retires it
+        note: What you checked, or what is true now when ok is False
+    """
+    return verify_memory(id, ok, note)
+
+
+def verify_memory(memory_id: int, ok: bool, note: str) -> Dict[str, Any]:
+    if ok:
+        return {"id": memory_id, "verified": db.verify(memory_id)}
+    reason = f"failed verification: {note}" if note else "failed verification"
+    return {"id": memory_id, "retired": db.forget(memory_id, reason), "reason": reason}
+
 
 @mcp.tool()
 async def memory_search_docs(
@@ -333,17 +406,21 @@ def memory_timeline(scope: str = "global", since: Optional[str] = None) -> List[
 async def memory_context_pack(
     scope: str = "global",
     query: Optional[str] = None,
-    k: int = 8
+    k: int = 8,
+    include_global: bool = True,
 ) -> Dict[str, Any]:
-    """One-call session bundle: profile, top memories, and recent episodes for a scope.
+    """One-call session bundle: profile, open_handoffs, top memories, and recent episodes for a scope.
     Call at session start and after context compaction instead of separate profile + recall calls.
+    open_handoffs pins active kind='handoff' items for the scope; retire resolved ones with memory_forget.
+    to_verify lists facts unchecked for 30+ days (confirm or retire them with memory_verify).
 
     Args:
-        scope: Target scope ('global', 'project:<name>', or 'all'); global memories are always included
+        scope: Target scope ('global', 'project:<name>', or 'all')
         query: Optional task description; ranks memories by relevance instead of recency
-        k: Maximum memories to return (default 8)
+        k: Maximum memories to return alongside open_handoffs (default 8)
+        include_global: Include 'global' memories alongside a project scope (default True)
     """
-    return await build_context_pack(scope, query, k)
+    return await build_context_pack(scope, query, k, include_global=include_global)
 
 @mcp.tool()
 def memory_delta(since: str, scope: str = "all", limit: int = DEFAULT_DELTA_LIMIT) -> Dict[str, Any]:
@@ -370,6 +447,7 @@ class RememberRequest(BaseModel):
     supersedes: Optional[int] = None
     tags: Optional[List[str]] = None
     source: Optional[Annotated[str, StringConstraints(max_length=MAX_SOURCE_CHARS)]] = None
+    dedup: bool = True
 
 class RecallRequest(BaseModel):
     query: Annotated[str, StringConstraints(max_length=MAX_QUERY_CHARS)]
@@ -382,14 +460,24 @@ class ContextPackRequest(BaseModel):
     scope: str = "global"
     query: Optional[Annotated[str, StringConstraints(max_length=MAX_QUERY_CHARS)]] = None
     k: int = Field(8, ge=1, le=MAX_K)
+    include_global: bool = True
 
 class ProfileRequest(BaseModel):
     key: str
     value: str
 
+class ScopeMergeRequest(BaseModel):
+    source: Annotated[str, StringConstraints(min_length=3, max_length=MAX_SOURCE_CHARS)]
+    target: Annotated[str, StringConstraints(min_length=3, max_length=MAX_SOURCE_CHARS)]
+
 class ForgetRequest(BaseModel):
     id: int
     reason: str = ""
+
+class VerifyRequest(BaseModel):
+    id: int
+    ok: bool = True
+    note: Annotated[str, StringConstraints(max_length=MAX_SOURCE_CHARS)] = ""
 
 class SkillSourceRequest(BaseModel):
     url: Annotated[str, StringConstraints(max_length=300)]
@@ -460,9 +548,11 @@ def set_profile_api(req: ProfileRequest, agent: str = Depends(verify_token)):
     db.set_profile(req.key, req.value)
     return {"status": "ok", "key": req.key}
 
-@app.post("/api/v1/remember")
-async def remember_api(req: RememberRequest, agent: str = Depends(verify_token)):
-    facts = [redact_secrets(f) for f in req.facts]
+async def save_facts(facts: List[str], *, kind: str, scope: str, source: Optional[Dict[str, Any]],
+                     created_by: str, supersedes: Optional[int] = None,
+                     tags: Optional[List[str]] = None, dedup: bool = True) -> Dict[str, Any]:
+    """The REST remember path: redact, embed (pending on failure), then store with dedup."""
+    facts = [redact_secrets(f) for f in facts]
     embedding_failed = False
     try:
         embeddings = await embedder.embed_passages(facts)
@@ -475,30 +565,39 @@ async def remember_api(req: RememberRequest, agent: str = Depends(verify_token))
         db.remember,
         facts=facts,
         embeddings=embeddings,
-        kind=req.kind,
-        scope=req.scope,
-        supersedes=req.supersedes,
-        tags=req.tags,
-        source=source_ref(req.source),
-        created_by=agent
+        kind=kind,
+        scope=scope,
+        supersedes=supersedes,
+        tags=tags,
+        source=source,
+        created_by=created_by,
+        dedup=dedup
     )
     if embedding_failed:
         res["embedding_pending"] = True
-    return res
+    return with_conflict_hint(res)
+
+
+@app.post("/api/v1/remember")
+async def remember_api(req: RememberRequest, agent: str = Depends(verify_token)):
+    return await save_facts(req.facts, kind=req.kind, scope=req.scope, source=source_ref(req.source),
+                            created_by=agent, supersedes=req.supersedes, tags=req.tags, dedup=req.dedup)
 
 @app.post("/api/v1/recall")
 async def recall_api(req: RecallRequest, agent: str = Depends(verify_token)):
     query = redact_secrets(req.query)
+    scope = await asyncio.to_thread(db.resolve_scope, req.scope)
     q_emb = await embed_query_or_none(query)
-    results = await recall_ranked(query, q_emb, req.k, scope=req.scope, kinds=req.kinds,
+    results = await recall_ranked(query, q_emb, req.k, scope=scope, kinds=req.kinds,
                                   include_superseded=req.include_superseded)
-    return {"results": results, "count": len(results),
-            "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, req.scope)}
+    return await with_scope_hint({"results": results, "count": len(results), "scope": scope,
+                                  "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope)},
+                                 scope)
 
 
 @app.post("/api/v1/context-pack")
 async def context_pack_api(req: ContextPackRequest, agent: str = Depends(verify_token)):
-    return await build_context_pack(req.scope, req.query, req.k)
+    return await build_context_pack(req.scope, req.query, req.k, include_global=req.include_global)
 
 
 @app.get("/api/v1/delta")
@@ -514,10 +613,22 @@ def forget_api(req: ForgetRequest, agent: str = Depends(verify_token)):
     res = db.forget(req.id, req.reason)
     return {"id": req.id, "retired": res}
 
+@app.post("/api/v1/scopes/merge")
+def merge_scopes_api(req: ScopeMergeRequest, agent: str = Depends(verify_token)):
+    try:
+        moved = db.merge_scope(req.source, req.target)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"source": req.source.strip(), "target": req.target.strip(), "moved": moved}
+
+@app.post("/api/v1/verify")
+def verify_api(req: VerifyRequest, agent: str = Depends(verify_token)):
+    return verify_memory(req.id, req.ok, req.note)
+
 @app.get("/api/v1/browse")
 def browse_api(scope: Optional[str] = None, kind: Optional[str] = None, state: str = "active",
                q: Optional[str] = None, limit: int = 25, offset: int = 0, agent: str = Depends(verify_token)):
-    page = db.browse(scope=scope, kind=kind, state=state, q=q, limit=min(max(limit, 1), 200), offset=max(offset, 0))
+    page = db.browse(scope=db.resolve_scope(scope), kind=kind, state=state, q=q, limit=min(max(limit, 1), 200), offset=max(offset, 0))
     hits = db.hit_map()
     for item in page["items"]:
         item.update(hits.get(item["id"], {"hits": 0, "last_recalled": None}))

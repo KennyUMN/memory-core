@@ -1,8 +1,9 @@
 import sqlite3
+import difflib
 import json
 import re
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
 from typing import List, Dict, Any, Iterator, Optional, Sequence, Tuple
 import array
@@ -10,10 +11,34 @@ import math
 from config import DB_PATH
 
 DUPLICATE_THRESHOLD = 0.90
+CONFLICT_THRESHOLD = 0.62
+MAX_CONFLICT_CANDIDATES = 3
 
-# Bulk kinds (indexed skills, doc chunks) drown out facts in delta and context packs.
+# Bulk kinds (indexed skills, doc chunks) drown out facts in recall, delta, and context packs.
 BULK_KINDS = ("skill", "doc_chunk")
+HANDOFF_KIND = "handoff"
+# Git batons come from hooks/git_baton.py; these phrases match its retire reasons.
+GIT_BATON_TAG = "auto-git"
+BATON_CLOSED_MARK = "is clean and pushed"
+BATON_REPLACED_MARK = "replaced by a newer git baton"
+MAX_OPEN_HANDOFFS = 10
+SKILLS_SCOPE = "skills-archive"
+
+
+def recall_excluded_kinds(
+    scope: Optional[str],
+    kinds: Optional[Sequence[str]],
+    exclude_kinds: Optional[Sequence[str]],
+) -> Sequence[str]:
+    """Bulk kinds stay out of recall unless requested explicitly by kinds or scope."""
+    if exclude_kinds is not None:
+        return exclude_kinds
+    if kinds or scope == SKILLS_SCOPE:
+        return ()
+    return BULK_KINDS
 SECONDS_PER_DAY = 86400
+# A memory nobody has saved or verified for this long is offered to agents for re-checking.
+STALE_DAYS = 30
 # Reciprocal Rank Fusion. Vector ranks weigh double: on a 36-query eval
 # (eval_recall.py) this raised MRR from 0.878 to 0.897 over equal weights.
 RRF_K = 60
@@ -42,6 +67,81 @@ def age_days(ts: Optional[str], now: datetime) -> Optional[float]:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return round((now - dt).total_seconds() / SECONDS_PER_DAY, 1)
+
+
+# Scopes every agent shares; never offered as a "did you mean" for a project scope.
+SHARED_SCOPES = ("global", "skills-archive")
+MIN_SCOPE_KEY = 4
+SCOPE_NAME_RATIO = 0.75
+MAX_SIMILAR_SCOPES = 3
+
+
+def _scope_key(scope: str) -> str:
+    """Comparable form of a scope's name: no prefix, case, or punctuation ('project:Bandar-Tracker' -> 'bandartracker')."""
+    return re.sub(r"[^0-9a-z]", "", scope.split(":", 1)[-1].casefold())
+
+
+def similar_scopes(scope: str, counts: Dict[str, int], limit: int = MAX_SIMILAR_SCOPES) -> List[str]:
+    """Known scopes whose names look like `scope`, best match first, then by active memory count.
+
+    A name matches when one key contains the other (both at least MIN_SCOPE_KEY long) or when
+    difflib rates them at SCOPE_NAME_RATIO or higher."""
+    key = _scope_key(scope)
+    if len(key) < MIN_SCOPE_KEY:
+        return []
+    scored = []
+    for other, n in counts.items():
+        other_key = _scope_key(other)
+        if other == scope or other in SHARED_SCOPES or not other_key:
+            continue
+        contains = len(other_key) >= MIN_SCOPE_KEY and (key in other_key or other_key in key)
+        ratio = 1.0 if contains else difflib.SequenceMatcher(None, key, other_key).ratio()
+        if ratio >= SCOPE_NAME_RATIO:
+            scored.append((ratio, n, other))
+    return [s for _, _, s in sorted(scored, key=lambda t: (-t[0], -t[1], t[2]))[:limit]]
+
+
+def _scope_prefix(scope: str) -> str:
+    return scope.split(":", 1)[0].strip().casefold()
+
+
+def canonical_scope(scope: str, counts: Dict[str, int]) -> str:
+    """One spelling per scope: lowercased, then folded into an existing scope with the same name key.
+
+    'project:BandarTracker' and 'project:bandartracker' both land in 'project:bandar-tracker' once
+    that scope holds memories. Scopes without a prefix ('global', 'all', 'skills-archive') pass through."""
+    if ":" not in scope:
+        return scope
+    prefix, name = (part.strip() for part in scope.split(":", 1))
+    lowered = f"{prefix.casefold()}:{name.casefold()}"
+    key = _scope_key(lowered)
+    same = [s for s in counts if ":" in s and _scope_prefix(s) == prefix.casefold() and _scope_key(s) == key]
+    if not key or not same:
+        return lowered
+    return min(same, key=lambda s: (s != s.casefold(), -counts[s], s))
+
+
+def scope_merge_suggestions(counts: Dict[str, int]) -> List[Dict[str, Any]]:
+    """Pairs of look-alike prefixed scopes, each suggesting the smaller one merge into the larger."""
+    out = []
+    for scope, n in sorted(counts.items()):
+        if ":" not in scope:
+            continue
+        for other in similar_scopes(scope, counts):
+            bigger = (counts[other], other == other.casefold()) > (n, scope == scope.casefold())
+            if ":" in other and _scope_prefix(other) == _scope_prefix(scope) and bigger:
+                out.append({"source": scope, "source_active": n, "target": other, "target_active": counts[other]})
+                break
+    return out
+
+
+def baton_outcome(valid_to: Optional[str], reason: Optional[str]) -> str:
+    """open, closed (branch clean and pushed), replaced (newer baton), or dismissed (retired by hand)."""
+    if valid_to is None:
+        return "open"
+    if BATON_CLOSED_MARK in (reason or ""):
+        return "closed"
+    return "replaced" if BATON_REPLACED_MARK in (reason or "") else "dismissed"
 
 
 def scope_filter(scope: Optional[str]) -> Tuple[str, List[str]]:
@@ -273,6 +373,7 @@ class MemoryDatabase:
         duplicate_threshold: float = DUPLICATE_THRESHOLD,
         dedup: bool = True
     ) -> Dict[str, Any]:
+        scope = self.resolve_scope(scope)
         now = datetime.now(timezone.utc).isoformat()
         clean_tags = redact_data(tags or [])
         clean_source = redact_data(source or {})
@@ -282,6 +383,7 @@ class MemoryDatabase:
         near_duplicates = []
         skipped = []
         pending_embedding_ids = []
+        conflict_by_id: Dict[int, Dict[str, Any]] = {}
 
         superseded = False
 
@@ -299,18 +401,23 @@ class MemoryDatabase:
                         "recall again and supersede the current fact"
                     )
 
-            # Pre-load active memory embeddings in same scope for near-duplicate check.
-            # Rows with NULL embedding are ignored by the dedup scan, and so is the row being
-            # superseded, since its replacement is expected to be similar to it.
+            # Pre-load active memory embeddings in same scope for near-duplicate and conflict checks.
+            # Rows with NULL embedding, bulk kinds (for non-bulk writes), and the superseded row are excluded.
+            if kind in BULK_KINDS:
+                kind_clause, kind_params = "AND kind = ?", (kind,)
+            else:
+                kind_clause = f"AND kind NOT IN ({','.join('?' * len(BULK_KINDS))})"
+                kind_params = BULK_KINDS
             active_rows = conn.execute(
-                "SELECT id, content, embedding FROM memories "
-                "WHERE scope = ? AND valid_to IS NULL AND embedding IS NOT NULL AND id IS NOT ?",
-                (scope, supersedes)
+                f"SELECT id, content, embedding FROM memories "
+                f"WHERE scope = ? AND valid_to IS NULL AND embedding IS NOT NULL AND id IS NOT ? {kind_clause}",
+                (scope, supersedes, *kind_params)
             ).fetchall()
 
             existing_ids = [r["id"] for r in active_rows]
             existing_contents = [r["content"] for r in active_rows]
             existing_vectors = [vector_from_blob(r["embedding"]) for r in active_rows]
+            preexisting_count = len(existing_ids)
 
             emb_list = list(embeddings) + [None] * max(0, len(facts) - len(embeddings))
 
@@ -336,6 +443,7 @@ class MemoryDatabase:
                 # Check near-duplicates if there are existing vectors
                 is_duplicate = False
                 top_match = None
+                sims: List[float] = []
 
                 if existing_vectors:
                     sims = [cosine_similarity(v, emb_vec) for v in existing_vectors]
@@ -371,6 +479,21 @@ class MemoryDatabase:
                 new_id = cur.lastrowid
                 saved_ids.append(new_id)
 
+                if kind not in BULK_KINDS and sims:
+                    for idx in range(min(preexisting_count, len(sims))):
+                        sim = sims[idx]
+                        if CONFLICT_THRESHOLD <= sim < duplicate_threshold:
+                            eid = existing_ids[idx]
+                            prev = conflict_by_id.get(eid)
+                            if prev is None or sim > prev["similarity"]:
+                                conflict_by_id[eid] = {
+                                    "existing_id": eid,
+                                    "existing_content": existing_contents[idx],
+                                    "similarity": round(float(sim), 4),
+                                    "new_id": new_id,
+                                    "new_fact": clean_content,
+                                }
+
                 # Add to existing records for subsequent batch items
                 existing_ids.append(new_id)
                 existing_contents.append(clean_content)
@@ -388,13 +511,19 @@ class MemoryDatabase:
                 )
                 superseded = True
 
+        conflict_candidates = sorted(
+            conflict_by_id.values(), key=lambda c: (-c["similarity"], c["existing_id"])
+        )[:MAX_CONFLICT_CANDIDATES]
+
         return {
             "saved_ids": saved_ids,
             "near_duplicates": near_duplicates,
+            "conflict_candidates": conflict_candidates,
             "skipped": skipped,
             "count": len(saved_ids),
             "pending_embedding_ids": pending_embedding_ids,
             "superseded": superseded,
+            "scope": scope,
         }
 
     def recall(
@@ -405,7 +534,8 @@ class MemoryDatabase:
         kinds: Optional[List[str]] = None,
         k: int = 8,
         include_superseded: bool = False,
-        exclude_kinds: Optional[Sequence[str]] = None
+        exclude_kinds: Optional[Sequence[str]] = None,
+        include_global: bool = True,
     ) -> List[Dict[str, Any]]:
         with self._get_conn() as conn:
             where_clauses = []
@@ -413,20 +543,21 @@ class MemoryDatabase:
 
             if not include_superseded:
                 where_clauses.append("valid_to IS NULL")
+            excluded = recall_excluded_kinds(scope, kinds, exclude_kinds)
             if kinds:
                 placeholders = ",".join("?" * len(kinds))
                 where_clauses.append(f"kind IN ({placeholders})")
                 params.extend(kinds)
-            if exclude_kinds:
-                where_clauses.append(f"kind NOT IN ({','.join('?' * len(exclude_kinds))})")
-                params.extend(exclude_kinds)
+            if excluded:
+                where_clauses.append(f"kind NOT IN ({','.join('?' * len(excluded))})")
+                params.extend(excluded)
 
             # Scope filtering:
             # scope=None or "all" applies no scope filter (searches across all scopes).
-            # When scope is set, "global" memories are always included alongside the target scope.
+            # When scope is set and include_global is True, "global" memories are included alongside the target scope.
             if scope and scope != "all":
-                if scope == "global":
-                    allowed_scopes = ["global"]
+                if scope == "global" or not include_global:
+                    allowed_scopes = [scope]
                 else:
                     allowed_scopes = ["global", scope]
                 placeholders = ",".join("?" * len(allowed_scopes))
@@ -527,6 +658,31 @@ class MemoryDatabase:
             )
             return cur.rowcount > 0
 
+    def verify(self, memory_id: int) -> bool:
+        """Stamp an active memory as confirmed true now; False if it is missing or retired."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._get_conn() as conn:
+            cur = conn.execute(
+                "UPDATE memories SET verified_at = ? WHERE id = ? AND valid_to IS NULL",
+                (now, memory_id)
+            )
+            return cur.rowcount > 0
+
+    def needs_check(self, scope: Optional[str] = None, limit: int = 3,
+                    stale_days: int = STALE_DAYS) -> List[Dict[str, Any]]:
+        """Active non-bulk memories not saved or verified for stale_days, longest-unchecked first."""
+        clause, params = scope_filter(scope)
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=stale_days)).isoformat()
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                f"SELECT id, kind, scope, content, valid_from, verified_at FROM memories "
+                f"WHERE valid_to IS NULL AND kind NOT IN ({','.join('?' * len(BULK_KINDS))}) AND {clause} "
+                f"AND COALESCE(verified_at, valid_from) < ? "
+                f"ORDER BY COALESCE(verified_at, valid_from) ASC LIMIT ?",
+                [*BULK_KINDS, *params, cutoff, limit],
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def newest_in_scope(self, scope: Optional[str] = None) -> Optional[str]:
         """Time of the newest active non-bulk memory visible from a scope, so callers can tell stale memory from fresh."""
         clause, params = scope_filter(scope)
@@ -536,6 +692,43 @@ class MemoryDatabase:
                 f"SELECT MAX(valid_from) FROM memories WHERE valid_to IS NULL AND kind NOT IN ({bulk}) AND {clause}",
                 [*BULK_KINDS, *params],
             ).fetchone()[0]
+
+    def scope_counts(self) -> Dict[str, int]:
+        """Active memories per scope."""
+        with self._get_conn() as conn:
+            return {r[0]: r[1] for r in conn.execute(
+                "SELECT scope, COUNT(*) FROM memories WHERE valid_to IS NULL GROUP BY scope")}
+
+    def resolve_scope(self, scope: Optional[str]) -> Optional[str]:
+        """The canonical spelling of a scope (see canonical_scope); reads and writes both go through it."""
+        if not scope or ":" not in scope:
+            return scope
+        return canonical_scope(scope, self.scope_counts())
+
+    def merge_scope(self, source: str, target: str) -> int:
+        """Move every memory, active and retired, from one prefixed scope to another; returns rows moved."""
+        source, target = source.strip(), target.strip()
+        if ":" not in source or ":" not in target:
+            raise ValueError("both scopes need a prefix such as 'project:'")
+        if source == target:
+            raise ValueError("source and target are the same scope")
+        with self._get_conn() as conn:
+            return conn.execute("UPDATE memories SET scope = ? WHERE scope = ?", (target, source)).rowcount
+
+    def scope_hint(self, scope: Optional[str]) -> Optional[Dict[str, Any]]:
+        """For a scope with no active memories of its own, say so and name look-alike scopes that have some.
+
+        Recall in such a scope silently falls back to global, which hides a mistyped project name."""
+        if not scope or scope in ("all", "global"):
+            return None
+        counts = self.scope_counts()
+        if counts.get(scope):
+            return None
+        similar = similar_scopes(scope, counts)
+        message = f"No memories are stored under {scope}, so results come from global only."
+        if similar:
+            message += " Retry with one of similar_scopes."
+        return {"message": message, "similar_scopes": [{"scope": s, "active": counts[s]} for s in similar]}
 
     def delta(self, since: str, scope: Optional[str] = None, limit: int = 50) -> Dict[str, Any]:
         """Memories added and retired since a time, oldest first, skipping bulk kinds.
@@ -566,18 +759,41 @@ class MemoryDatabase:
             "has_more_retired": len(retired) > limit,
         }
 
-    def recent(self, scope: Optional[str] = None, kinds: Optional[List[str]] = None, limit: int = 8) -> List[Dict[str, Any]]:
-        """Newest active memories visible from a scope, skipping bulk kinds unless kinds names them."""
-        clause, params = scope_filter(scope)
+    def open_handoffs(self, scope: Optional[str] = None, limit: int = MAX_OPEN_HANDOFFS) -> List[Dict[str, Any]]:
+        """Active handoff items for a scope (exact scope match unless scope is None/'all'), newest first."""
+        if not scope or scope == "all":
+            clause, params = "1=1", []
+        else:
+            clause, params = "scope = ?", [scope]
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                f"SELECT id, kind, scope, content, source, tags, created_by, valid_from FROM memories "
+                f"WHERE valid_to IS NULL AND kind = ? AND {clause} ORDER BY valid_from DESC, id DESC LIMIT ?",
+                [HANDOFF_KIND, *params, limit],
+            ).fetchall()
+        return [{**dict(r), "source": json.loads(r["source"] or "{}"), "tags": json.loads(r["tags"] or "[]")}
+                for r in rows]
+
+    def recent(self, scope: Optional[str] = None, kinds: Optional[List[str]] = None, limit: int = 8,
+               include_global: bool = True) -> List[Dict[str, Any]]:
+        """Newest active memories visible from a scope, prioritizing target-scope items before global."""
+        if not include_global and scope and scope != "all":
+            clause, params = "scope = ?", [scope]
+        else:
+            clause, params = scope_filter(scope)
         if kinds:
             kind_sql, kind_params = f"kind IN ({','.join('?' * len(kinds))})", list(kinds)
         else:
             kind_sql, kind_params = f"kind NOT IN ({','.join('?' * len(BULK_KINDS))})", list(BULK_KINDS)
+        if include_global and scope and scope not in ("all", "global"):
+            order_sql, order_params = "(scope != ?) ASC, valid_from DESC, id DESC", [scope]
+        else:
+            order_sql, order_params = "valid_from DESC, id DESC", []
         with self._get_conn() as conn:
             rows = conn.execute(
                 f"SELECT id, kind, scope, content, created_by, valid_from FROM memories "
-                f"WHERE valid_to IS NULL AND {kind_sql} AND {clause} ORDER BY valid_from DESC LIMIT ?",
-                [*kind_params, *params, limit],
+                f"WHERE valid_to IS NULL AND {kind_sql} AND {clause} ORDER BY {order_sql} LIMIT ?",
+                [*kind_params, *params, *order_params, limit],
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -680,9 +896,15 @@ class MemoryDatabase:
             for i in range(days - 1, -1, -1):
                 d = (today - timedelta(days=i)).isoformat()
                 per_day.append({"day": d, "n": counts.get(d, 0)})
+            by_scope = group("scope")
+            batons = {"open": 0, "closed": 0, "replaced": 0, "dismissed": 0}
+            for valid_to, reason in conn.execute(
+                    "SELECT valid_to, retired_reason FROM memories WHERE kind = ? AND tags LIKE ?",
+                    (HANDOFF_KIND, f'%"{GIT_BATON_TAG}"%')):
+                batons[baton_outcome(valid_to, reason)] += 1
             return {
                 "active": one("SELECT COUNT(*) FROM memories WHERE valid_to IS NULL"),
                 "retired": one("SELECT COUNT(*) FROM memories WHERE valid_to IS NOT NULL"),
-                "by_kind": group("kind"), "by_scope": group("scope"), "by_creator": group("created_by"),
-                "per_day": per_day,
+                "by_kind": group("kind"), "by_scope": by_scope, "by_creator": group("created_by"),
+                "per_day": per_day, "scope_merges": scope_merge_suggestions(by_scope), "batons": batons,
             }

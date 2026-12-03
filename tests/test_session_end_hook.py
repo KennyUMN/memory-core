@@ -1,0 +1,235 @@
+import importlib.util
+import io
+import json
+import subprocess
+import sys
+import urllib.error
+from pathlib import Path
+
+HOOKS = Path(__file__).resolve().parent.parent / "hooks"
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, HOOKS / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+end = load("session_end")
+start = load("session_context")
+baton = load("git_baton")
+
+URL = "http://memory.test:8420"
+ENV = {"MEMORY_CORE_URL": URL, "MEMORY_CORE_TOKEN": "tok"}
+
+
+def git(*args, cwd):
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *args], cwd=cwd, check=True, capture_output=True)
+
+
+def pushed_repo(tmp_path, name="Demo"):
+    """A clone whose main branch is committed and pushed to a local bare remote."""
+    git("init", "-q", "--bare", "-b", "main", str(tmp_path / "remote.git"), cwd=tmp_path)
+    repo = tmp_path / name
+    git("clone", "-q", str(tmp_path / "remote.git"), str(repo), cwd=tmp_path)
+    git("checkout", "-q", "-b", "main", cwd=repo)
+    (repo / "a.py").write_text("x = 1\n")
+    git("add", ".", cwd=repo)
+    git("commit", "-q", "-m", "init", cwd=repo)
+    git("push", "-q", "origin", "main", cwd=repo)
+    return repo
+
+
+class FakeServer:
+    """Records POSTs and serves browse results for the hook's GET."""
+
+    def __init__(self, items=(), fail=False):
+        self.items, self.fail, self.posts = list(items), fail, []
+
+    def post(self, url, token, path, body):
+        if self.fail:
+            raise urllib.error.URLError("unreachable")
+        self.posts.append((path, body))
+        return {}
+
+    def fetch(self, url, token, path):
+        assert path.startswith("/api/v1/browse?") and "kind=handoff" in path and "scope=project%3Ademo" in path
+        return {"items": self.items}
+
+
+def run_end(repo, server):
+    return end.run(json.dumps({"cwd": str(repo)}), ENV, server.post, server.fetch)
+
+
+def test_git_state_reads_changed_files_and_unpushed_commits(tmp_path):
+    repo = pushed_repo(tmp_path)
+    state = baton.git_state(str(repo))
+    assert (state["branch"], state["dirty"], state["untracked"], state["unpushed"]) == ("main", [], [], 0)
+    assert state["checkout"].startswith(state["host"] + ":") and baton.is_clean(state)
+    (repo / "a.py").write_text("x = 2\n")
+    (repo / "notes.txt").write_text("scratch\n")
+    git("commit", "-q", "--allow-empty", "-m", "wip", cwd=repo)
+    state = baton.git_state(str(repo))
+    assert state["dirty"] == ["a.py"] and state["untracked"] == ["notes.txt"] and state["unpushed"] == 1
+    assert not baton.is_clean(state)
+
+
+def test_untracked_files_alone_never_leave_a_baton(tmp_path):
+    repo = pushed_repo(tmp_path)
+    (repo / "notes.txt").write_text("scratch\n")
+    assert baton.is_clean(baton.git_state(str(repo)))
+    server = FakeServer()
+    assert run_end(repo, server) == "" and server.posts == []
+
+
+def test_repo_without_a_remote_has_nothing_to_push(tmp_path):
+    repo = tmp_path / "local"
+    repo.mkdir()
+    git("init", "-q", cwd=repo)
+    git("commit", "-q", "--allow-empty", "-m", "init", cwd=repo)
+    assert baton.is_clean(baton.git_state(str(repo)))
+
+
+def test_baton_text_names_files_and_commits_and_stays_short():
+    state = {"branch": "feat/x", "sha": "abc1234", "host": "mac", "dirty": [f"dir/{'n' * 90}{i}.py" for i in range(6)],
+             "untracked": ["notes.txt"], "unpushed": 2}
+    text = baton.baton_text(state)
+    assert "A session on mac ended on branch feat/x at abc1234" in text and "+2 more" in text
+    assert "6 uncommitted file(s)" in text and "2 commit(s) on no remote and 1 untracked file(s)." in text
+    assert len(text) < 500
+    assert "with 1 commit(s) on no remote." in baton.baton_text({**state, "dirty": [], "untracked": [], "unpushed": 1})
+
+
+def test_session_end_saves_a_baton_for_unfinished_work(tmp_path):
+    repo = pushed_repo(tmp_path)
+    (repo / "a.py").write_text("x = 2\n")
+    server = FakeServer()
+    assert run_end(repo, server) == "saved"
+    [(path, body)] = server.posts
+    assert path == "/api/v1/remember" and body["kind"] == "handoff" and body["scope"] == "project:demo"
+    assert body["tags"] == baton.baton_tags(baton.git_state(str(repo))) and body["dedup"] is False
+    assert body["tags"][:2] == ["auto-git", "branch:main"] and body["tags"][2].startswith("checkout:")
+    assert "1 uncommitted file(s) (a.py)" in body["facts"][0] and body["source"].startswith("git:main@")
+
+
+def test_session_end_replaces_a_changed_baton_and_skips_an_unchanged_one(tmp_path):
+    repo = pushed_repo(tmp_path)
+    (repo / "a.py").write_text("x = 2\n")
+    state = baton.git_state(str(repo))
+    text, tags = baton.baton_text(state), baton.baton_tags(state)
+    other_branch = {"id": 8, "content": "old", "tags": [*tags[:1], "branch:dev", tags[2]]}
+    same = FakeServer([{"id": 7, "content": text, "tags": tags}, other_branch])
+    assert run_end(repo, same) == "" and same.posts == []
+
+    stale = FakeServer([{"id": 7, "content": "older text", "tags": tags}, other_branch])
+    assert run_end(repo, stale) == "saved"
+    assert [p for p, _ in stale.posts] == ["/api/v1/forget", "/api/v1/remember"]
+    assert stale.posts[0][1]["id"] == 7
+
+
+def own_tags(repo):
+    return baton.baton_tags(baton.git_state(str(repo)))
+
+
+OTHER_CHECKOUT = ["auto-git", "branch:main", "checkout:laptop:0badc0de"]
+
+
+def test_session_end_retires_the_baton_once_the_branch_is_clean_and_pushed(tmp_path):
+    repo = pushed_repo(tmp_path)
+    server = FakeServer([{"id": 7, "content": "old", "tags": own_tags(repo)}])
+    assert run_end(repo, server) == "retired 1"
+    assert server.posts == [("/api/v1/forget", {"id": 7, "reason": "branch main is clean and pushed"})]
+    quiet = FakeServer()
+    assert run_end(repo, quiet) == "" and quiet.posts == []
+
+
+def test_batons_from_another_checkout_are_never_retired_or_replaced(tmp_path):
+    repo = pushed_repo(tmp_path)
+    theirs = {"id": 5, "scope": "project:demo", "content": "A session on laptop ended on branch main.", "tags": OTHER_CHECKOUT}
+    clean = FakeServer([theirs])
+    assert run_end(repo, clean) == "" and clean.posts == []
+    (repo / "a.py").write_text("x = 2\n")
+    dirty = FakeServer([theirs])
+    assert run_end(repo, dirty) == "saved" and [p for p, _ in dirty.posts] == ["/api/v1/remember"]
+    (repo / "a.py").write_text("x = 1\n")
+    forgot = []
+    pack = start.retire_clean_batons(str(repo), baton_pack(theirs), lambda i, r: forgot.append(i))
+    assert forgot == [] and pack["open_handoffs"] == [theirs]
+
+
+def test_session_end_main_always_exits_zero(tmp_path, monkeypatch, capsys):
+    repo = pushed_repo(tmp_path)
+    (repo / "a.py").write_text("x = 2\n")
+    failing = FakeServer(fail=True)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"cwd": str(repo)})))
+    monkeypatch.setattr(end, "api", failing.post)
+    monkeypatch.setattr(end, "get", lambda *a: {"items": []})
+    for k, v in ENV.items():
+        monkeypatch.setenv(k, v)
+    assert end.main() == 0
+    assert "memory-core baton skipped" in capsys.readouterr().err
+    assert end.run(json.dumps({"cwd": str(repo)}), {}, failing.post, failing.fetch) == ""
+
+
+def baton_pack(*handoffs):
+    return {"scope": "project:demo", "open_handoffs": list(handoffs), "memories": [], "to_verify": []}
+
+
+NOTE = {"id": 9, "scope": "project:demo", "content": "OPEN: finish webhook retry.", "tags": []}
+
+
+def main_baton(repo):
+    return {"id": 7, "scope": "project:demo", "content": "A session ended on branch main.", "tags": own_tags(repo)}
+
+
+def test_session_start_retires_batons_for_a_clean_branch_and_keeps_other_handoffs(tmp_path):
+    repo = pushed_repo(tmp_path)
+    forgot = []
+    pack = start.retire_clean_batons(str(repo), baton_pack(main_baton(repo), NOTE), lambda i, r: forgot.append(i))
+    assert forgot == [7] and pack["open_handoffs"] == [NOTE]
+
+
+def test_session_start_keeps_the_baton_while_work_is_unfinished_or_the_server_is_down(tmp_path):
+    repo = pushed_repo(tmp_path)
+    MAIN_BATON = main_baton(repo)
+
+    def down(i, r):
+        raise urllib.error.URLError("unreachable")
+    assert start.retire_clean_batons(str(repo), baton_pack(MAIN_BATON), down)["open_handoffs"] == [MAIN_BATON]
+    (repo / "a.py").write_text("x = 2\n")
+    forgot = []
+    assert start.retire_clean_batons(str(repo), baton_pack(MAIN_BATON), forgot.append)["open_handoffs"] == [MAIN_BATON]
+    assert forgot == []
+
+
+def test_session_start_brief_drops_a_retired_baton(tmp_path):
+    repo = pushed_repo(tmp_path)
+    MAIN_BATON = main_baton(repo)
+    calls = []
+
+    def api(url, token, path, body):
+        calls.append(path)
+        return baton_pack(MAIN_BATON) if path == "/api/v1/context-pack" else {"retired": True}
+    assert start.run(json.dumps({"cwd": str(repo)}), ENV, api) == ""
+    assert calls == ["/api/v1/context-pack", "/api/v1/forget"]
+
+
+def test_brief_labels_batons_left_on_another_host():
+    mine = {"id": 7, "scope": "project:demo", "content": "A session on mac ended on branch main.",
+            "tags": ["auto-git", "branch:main", "checkout:mac:1234abcd"]}
+    theirs = {"id": 5, "scope": "project:demo", "content": "A session on laptop ended on branch main.", "tags": OTHER_CHECKOUT}
+    text = start.render("project:demo", baton_pack(mine, theirs, NOTE), host="mac")
+    assert "#5 [WIP on laptop: continue it there or coordinate; do not redo it here]" in text
+    assert "#7 A session on mac" in text and "#9 OPEN" in text and text.count("WIP on") == 1
+    assert "WIP on" not in start.render("project:demo", baton_pack(theirs), host=None)
+    assert baton.baton_host(NOTE) is None and baton.baton_host(theirs) == "laptop"
+
+
+def test_retire_reasons_match_what_the_dashboard_counts():
+    import database
+    assert database.GIT_BATON_TAG == baton.BATON_TAG
+    assert database.baton_outcome("2026-12-02", baton.clean_reason("feat/x")) == "closed"
+    assert database.baton_outcome("2026-12-02", baton.REPLACED_REASON) == "replaced"
+    assert database.baton_outcome("2026-12-02", "handoff resolved") == "dismissed"
+    assert database.baton_outcome(None, None) == "open"

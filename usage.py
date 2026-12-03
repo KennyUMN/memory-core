@@ -11,7 +11,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from database import MemoryDatabase, redact_secrets
+from database import MemoryDatabase, recall_excluded_kinds, redact_secrets
 
 log = logging.getLogger("memory-core.usage")
 
@@ -21,7 +21,7 @@ current_source = contextvars.ContextVar("current_source", default="direct")
 
 CHARS_PER_TOKEN = 4
 CONFIDENT_SIM = 0.40
-RECALL_TYPES = ("recall", "search_docs")
+RECALL_TYPES = ("recall", "search_docs", "context_pack")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -48,7 +48,7 @@ CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
 RECALLED_IDS = """
     SELECT CAST(j.value AS INTEGER) AS mid, COUNT(*) AS hits, MAX(e.ts) AS last_ts
     FROM events e, json_each(e.result_ids) j
-    WHERE e.type IN ('recall', 'search_docs')
+    WHERE e.type IN ('recall', 'search_docs', 'context_pack')
     GROUP BY mid
 """
 
@@ -92,41 +92,62 @@ class LoggedDatabase(MemoryDatabase):
             # A logging failure must never break a memory operation.
             log.exception("failed to record %s event", type_)
 
-    def _baseline_chars(self, scope: Optional[str], kinds: Optional[List[str]]) -> int:
+    def _baseline_chars(self, scope: Optional[str], kinds: Optional[List[str]],
+                        exclude_kinds=None) -> int:
         sql, params = "SELECT COALESCE(SUM(length(content)), 0) FROM memories WHERE valid_to IS NULL", []
         if scope and scope != "all":
-            sql += " AND scope IN ('global', ?)"
-            params.append(scope)
+            sql += " AND scope IN ('global', ?)" if scope != "global" else " AND scope = 'global'"
+            if scope != "global":
+                params.append(scope)
+        excluded = recall_excluded_kinds(scope, kinds, exclude_kinds)
         if kinds:
             sql += f" AND kind IN ({','.join('?' * len(kinds))})"
             params.extend(kinds)
+        if excluded:
+            sql += f" AND kind NOT IN ({','.join('?' * len(excluded))})"
+            params.extend(excluded)
         with self._get_conn() as conn:
             return conn.execute(sql, params).fetchone()[0]
 
     def recall(self, query, query_embedding, scope=None, kinds=None, k=8, include_superseded=False,
-               exclude_kinds=None):
+               exclude_kinds=None, include_global=True):
         start = time.perf_counter()
         results = super().recall(query, query_embedding, scope=scope, kinds=kinds, k=k,
-                                 include_superseded=include_superseded, exclude_kinds=exclude_kinds)
+                                 include_superseded=include_superseded, exclude_kinds=exclude_kinds,
+                                 include_global=include_global)
         self._log(
             "search_docs" if kinds == ["doc_chunk"] else "recall",
             scope=scope, query=query, k=k, ids=[r["id"] for r in results],
             top_score=max((r["similarity"] for r in results), default=None),
             served_chars=sum(len(r["content"]) for r in results),
-            baseline_chars=self._baseline_chars(scope, kinds),
+            baseline_chars=self._baseline_chars(scope, kinds, exclude_kinds),
             latency_ms=(time.perf_counter() - start) * 1000,
             detail={"degraded": "bm25_only"} if query_embedding is None else None,
         )
         return results
 
+    def log_context_pack(self, *, scope=None, k=None, ids=(), served_chars=0, latency_ms=0.0,
+                         open_handoffs=0, to_verify=0) -> None:
+        """Record memories delivered by a session context pack so hits reflect startup briefings."""
+        self._log(
+            "context_pack",
+            scope=scope,
+            k=k,
+            ids=ids,
+            served_chars=served_chars,
+            latency_ms=latency_ms,
+            detail={"open_handoffs": open_handoffs, "to_verify": to_verify},
+        )
+
     def remember(self, facts, *args, **kwargs):
         start = time.perf_counter()
         res = super().remember(facts, *args, **kwargs)
         self._log(
-            "remember", scope=kwargs.get("scope", "global"), query=(facts[0][:200] if facts else None),
+            "remember", scope=res.get("scope", kwargs.get("scope", "global")), query=(facts[0][:200] if facts else None),
             ids=res["saved_ids"], served_chars=sum(len(f) for f in facts),
             latency_ms=(time.perf_counter() - start) * 1000,
             detail={"facts": len(facts), "near_duplicates": len(res.get("near_duplicates", [])),
+                    "conflicts": len(res.get("conflict_candidates", [])),
                     "supersedes": kwargs.get("supersedes"),
                     "skipped": len(res.get("skipped", [])),
                     "pending_embeddings": len(res.get("pending_embedding_ids", []))},
@@ -136,6 +157,16 @@ class LoggedDatabase(MemoryDatabase):
     def forget(self, memory_id, reason=""):
         ok = super().forget(memory_id, reason)
         self._log("forget", ids=[memory_id], detail={"reason": reason, "retired": ok})
+        return ok
+
+    def merge_scope(self, source, target):
+        moved = super().merge_scope(source, target)
+        self._log("merge_scope", scope=target.strip(), detail={"source": source.strip(), "moved": moved})
+        return moved
+
+    def verify(self, memory_id):
+        ok = super().verify(memory_id)
+        self._log("verify", ids=[memory_id], detail={"verified": ok})
         return ok
 
     # ---- analytics -----------------------------------------------------
@@ -162,11 +193,12 @@ class LoggedDatabase(MemoryDatabase):
             per_day = {}
             for i in range(days - 1, -1, -1):
                 day = (datetime.now(timezone.utc).date() - timedelta(days=i)).isoformat()
-                per_day[day] = {"day": day, "recall": 0, "remember": 0, "forget": 0}
+                per_day[day] = {"day": day, "recall": 0, "remember": 0, "forget": 0, "verify": 0}
             for r in conn.execute(
                     "SELECT substr(ts, 1, 10) d, type, COUNT(*) n FROM events WHERE ts >= ? GROUP BY d, type", (since,)):
                 bucket = "recall" if r["type"] in RECALL_TYPES else r["type"]
-                if r["d"] in per_day:
+                # The traffic chart has fixed buckets; other event types (merge_scope, ...) stay out of it.
+                if r["d"] in per_day and bucket in per_day[r["d"]]:
                     per_day[r["d"]][bucket] += r["n"]
 
             by_agent = {r[0]: r[1] for r in conn.execute(
