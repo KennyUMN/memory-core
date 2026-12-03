@@ -184,7 +184,7 @@ main { grid-area: main; min-width: 0; max-width: 76rem; padding: var(--sp-6) var
 .abstract { font: 400 var(--t-abstract)/1.22 var(--font-serif); letter-spacing: -0.018em; max-width: 34ch; text-wrap: pretty; }
 .num { color: var(--stamp); font-weight: 600; font-variant-numeric: lining-nums tabular-nums; }
 .figures {
-  display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); margin: var(--sp-6) 0;
+  display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); margin: var(--sp-6) 0;
   border-top: 2px solid var(--ink); border-bottom: 1px solid var(--rule-strong);
 }
 .figures > div { padding: var(--sp-3) var(--sp-3) var(--sp-4); border-left: 1px solid var(--rule); min-width: 0; }
@@ -907,7 +907,7 @@ const $ = (id) => document.getElementById(id);
 const SVGNS = "http://www.w3.org/2000/svg";
 const VIEWS = ["ledger", "stacks", "chronicle", "recall", "log", "skills"];
 const TITLES = { ledger: "Ledger", stacks: "Stacks", chronicle: "Chronicle", recall: "Recall", log: "Log", skills: "Skills" };
-const TYPES = { recall: "recall", context_pack: "pack", search_docs: "docs", remember: "remember", verify: "verify", forget: "forget" };
+const TYPES = { recall: "recall", context_pack: "pack", search_docs: "docs", remember: "remember", verify: "verify", forget: "forget", used: "used" };
 const PAGE = 30, EV_PAGE = 40, LATEST_N = 6, AUTO_MS = 15000, CORPUS_CAP = 6000, ALIKE_MIN = 0.6, ALIKE_MAX_ITEMS = 600;
 
 const store = {
@@ -1145,6 +1145,7 @@ function renderLedger(u, st, ev, first) {
   const N = (v) => h("strong", { class: "num" }, fmtN(v));
   const scopes = Object.keys(st.by_scope || {}).length;
   const recalls = u.recalls || 0, confident = u.confident || 0, weak = gapCount(u), degraded = u.degraded || 0;
+  const used = u.used || 0, injected = u.injected || 0;
   const parts = [];
   if (!st.active && !st.retired) parts.push("The core is empty. Cards appear here once an agent calls remember.");
   else parts.push("The core holds ", N(st.active), plural(st.active, " memory", " memories"), " across ", N(scopes), plural(scopes, " scope", " scopes"),
@@ -1164,6 +1165,8 @@ function renderLedger(u, st, ev, first) {
     fig("Recalls", fmtN(recalls), `last ${u.days} days`),
     fig("Confident", conf == null ? "—" : conf + "%", `best match ≥ ${u.confident_sim}`),
     fig("Gaps", fmtN(weak), "weak recalls"),
+    fig("Acted on", injected ? pctOf(used, injected) + "%" : "—",
+      injected ? `${fmtN(used)} of ${fmtN(injected)} injected` : "no session reports yet"),
     fig("Search", recalls ? fmtMs(u.avg_ms) : "—", recalls ? `p95 ${fmtMs(u.p95_ms)}` : "no recalls yet"),
   );
   renderTraffic(u.per_day || [], u.days);
