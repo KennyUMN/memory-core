@@ -20,6 +20,7 @@ HANDOFF_KIND = "handoff"
 # Git batons come from hooks/git_baton.py; these phrases match its retire reasons.
 GIT_BATON_TAG = "auto-git"
 BATON_CLOSED_MARK = "is clean and pushed"
+BATON_MERGED_MARK = "is merged into"
 BATON_REPLACED_MARK = "replaced by a newer git baton"
 MAX_OPEN_HANDOFFS = 10
 SKILLS_SCOPE = "skills-archive"
@@ -136,10 +137,10 @@ def scope_merge_suggestions(counts: Dict[str, int]) -> List[Dict[str, Any]]:
 
 
 def baton_outcome(valid_to: Optional[str], reason: Optional[str]) -> str:
-    """open, closed (branch clean and pushed), replaced (newer baton), or dismissed (retired by hand)."""
+    """open, closed (branch clean and pushed, or its commit merged), replaced (newer baton), or dismissed."""
     if valid_to is None:
         return "open"
-    if BATON_CLOSED_MARK in (reason or ""):
+    if BATON_CLOSED_MARK in (reason or "") or BATON_MERGED_MARK in (reason or ""):
         return "closed"
     return "replaced" if BATON_REPLACED_MARK in (reason or "") else "dismissed"
 

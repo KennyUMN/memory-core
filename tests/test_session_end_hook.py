@@ -233,3 +233,62 @@ def test_retire_reasons_match_what_the_dashboard_counts():
     assert database.baton_outcome("2026-12-02", baton.REPLACED_REASON) == "replaced"
     assert database.baton_outcome("2026-12-02", "handoff resolved") == "dismissed"
     assert database.baton_outcome(None, None) == "open"
+
+
+def feature_commit_merged(repo):
+    """A commit made on a feature branch, merged into main with a merge commit, and pushed."""
+    git("checkout", "-q", "-b", "feat/x", cwd=repo)
+    (repo / "b.py").write_text("y = 1\n")
+    git("add", ".", cwd=repo)
+    git("commit", "-q", "-m", "feature", cwd=repo)
+    sha = baton.git_state(str(repo))["sha"]
+    git("checkout", "-q", "main", cwd=repo)
+    git("merge", "-q", "--no-ff", "-m", "merge feat/x", "feat/x", cwd=repo)
+    git("push", "-q", "origin", "main", cwd=repo)
+    return sha
+
+
+def commit_baton(sha, mid=4, tags=None, extra=""):
+    content = (f"A session on laptop ended on branch feat/x at {sha} with {extra}1 commit(s) on no remote. "
+               "Check this work before starting something new.")
+    return {"id": mid, "scope": "project:demo", "content": content, "tags": tags or OTHER_CHECKOUT}
+
+
+def test_session_start_retires_a_baton_whose_commit_landed_in_the_default_branch(tmp_path):
+    repo = pushed_repo(tmp_path)
+    sha = feature_commit_merged(repo)
+    (repo / "a.py").write_text("x = 2\n")  # unfinished work here must not block the merged check
+    forgot = []
+    pack = start.retire_clean_batons(str(repo), baton_pack(commit_baton(sha), NOTE), lambda i, r: forgot.append((i, r)))
+    assert forgot == [(4, f"commit {sha} is merged into origin/main")] and pack["open_handoffs"] == [NOTE]
+    tagged = commit_baton("0000000", tags=OTHER_CHECKOUT + [f"commit:{sha}"])
+    assert start.retire_clean_batons(str(repo), baton_pack(tagged), lambda i, r: None)["open_handoffs"] == []
+
+
+def test_batons_stay_open_until_their_commit_lands(tmp_path):
+    repo = pushed_repo(tmp_path)
+    git("commit", "-q", "--allow-empty", "-m", "local only", cwd=repo)
+    unpushed = baton.git_state(str(repo))["sha"]
+    keep = [commit_baton(unpushed), commit_baton("deadbee", mid=5),
+            commit_baton(unpushed, mid=6, extra="1 uncommitted file(s) (a.py), "), NOTE]
+    forgot = []
+    pack = start.retire_clean_batons(str(repo), baton_pack(*keep), lambda i, r: forgot.append(i))
+    assert forgot == [] and pack["open_handoffs"] == keep
+
+
+def test_session_end_tags_the_commit_only_when_no_files_are_uncommitted(tmp_path):
+    repo = pushed_repo(tmp_path)
+    git("commit", "-q", "--allow-empty", "-m", "wip", cwd=repo)
+    commits_only = FakeServer()
+    assert run_end(repo, commits_only) == "saved"
+    sha = baton.git_state(str(repo))["sha"]
+    assert commits_only.posts[0][1]["tags"][-1] == f"commit:{sha}"
+    (repo / "a.py").write_text("x = 2\n")
+    dirty = FakeServer()
+    assert run_end(repo, dirty) == "saved"
+    assert not any(t.startswith("commit:") for t in dirty.posts[0][1]["tags"])
+
+
+def test_merged_retire_reason_counts_as_closed_on_the_dashboard():
+    import database
+    assert database.baton_outcome("2026-12-03", baton.merged_reason("d3596cb", "origin/main")) == "closed"
