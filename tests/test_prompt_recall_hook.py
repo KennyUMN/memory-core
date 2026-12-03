@@ -73,7 +73,8 @@ def test_run_skips_short_prompts_slash_commands_and_missing_config(tmp_path, mon
     monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
     repo = git_repo(tmp_path)
     calls = []
-    for prompt in ("lanjut", "/next-up find ideas for this repo", "   "):
+    payload = "<task-notification>\n<task-id>b0151pu90</task-id>\n<status>completed</status>"
+    for prompt in ("lanjut", "/next-up find ideas for this repo", "   ", payload):
         assert hook.run(stdin(repo, prompt=prompt), ENV, fake_call([RELEVANT], calls)) == ""
     assert hook.run(stdin(repo), {}, fake_call([RELEVANT], calls)) == ""
     assert hook.run(stdin(tmp_path), ENV, fake_call([RELEVANT], calls)) == ""  # not a git repo

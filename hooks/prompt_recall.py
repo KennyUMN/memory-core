@@ -4,8 +4,8 @@
 Runs one memory-core recall per prompt in the repo scope (global facts included) and injects at most
 MAX_FACTS facts whose cross-encoder rerank_score clears MIN_RERANK_SCORE. Cosine similarity alone
 cannot tell a relevant fact from noise (unrelated facts reach 0.44), so it gates only when the
-reranker is off. Facts already injected earlier in the session are not repeated. Short prompts and
-slash commands are skipped. Requests carry X-Memory-Source: hook so the server can keep these
+reranker is off. Facts already injected earlier in the session are not repeated. Short prompts,
+slash commands, and harness payloads such as <task-notification> are skipped. Requests carry X-Memory-Source: hook so the server can keep these
 automatic recalls out of the weak-query gap list.
 
 Stdlib only. It never fails the prompt: every error ends in a quiet exit 0.
@@ -52,7 +52,8 @@ def recall(url: str, token: str, body: dict) -> Dict[str, Any]:
 
 def worth_recalling(prompt: str) -> bool:
     text = prompt.strip()
-    return len(text) >= MIN_PROMPT_CHARS and not text.startswith("/")
+    # Prompts opening with a tag are harness payloads (<task-notification>, <command-message>), not user words.
+    return len(text) >= MIN_PROMPT_CHARS and not text.startswith(("/", "<"))
 
 
 def is_confident(result: Dict[str, Any]) -> bool:
