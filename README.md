@@ -60,6 +60,20 @@ For Antigravity (`hooks.json`), the same script auto-detects the `SessionStart` 
 }
 ```
 
+## Auto-memory mirror
+
+Claude Code keeps its own auto-memory files in `~/.claude/projects/<folder>/memory/*.md` on one machine, where Antigravity and other machines never see them. `hooks/mirror_auto_memory.py` copies each file into memory-core as one fact tagged `auto-memory`, in the repo's scope (`global` for the home folder, `project:<folder>` for a folder under home that is not a git checkout). A changed file supersedes its earlier copy, a deleted file retires it, and a local state file (`~/.config/memory-core/auto-memory-mirror.json`) keeps unchanged files from costing a request. Files that mention passwords, secrets, API keys, private keys, or bearer tokens never leave the machine. Run `python3 hooks/mirror_auto_memory.py --all` once per machine to backfill (add `--dry-run` to preview), then wire it as a `SessionEnd` hook, where it mirrors only the session's own project:
+
+```json
+{
+  "hooks": {
+    "SessionEnd": [
+      { "hooks": [ { "type": "command", "command": "python3 /path/to/memory-core/hooks/mirror_auto_memory.py", "timeout": 15 } ] }
+    ]
+  }
+}
+```
+
 ## Git baton
 
 `hooks/session_end.py` runs at session end and reads only git, with no LLM involved. When the checkout has uncommitted changes to tracked files or commits that are on no remote, it saves one `kind=handoff` memory in the repo scope, such as "A session on macbook ended on branch feat/x at abc1234 with 2 uncommitted file(s) (server.py, usage.py) and 1 commit(s) on no remote." The baton is tagged `auto-git`, `branch:<name>`, and `checkout:<host>:<hash>`. Each later session end replaces it, and once the branch is clean and pushed, the session-end or session-start hook on the same checkout retires it. A hook never touches batons from another checkout, so a clean clone on a second machine leaves the first machine's baton in place. Untracked files are named in a baton but never cause one. The startup brief labels a baton written on another host ("WIP on laptop: continue it there or coordinate; do not redo it here"), and the dashboard's Git batons list counts how many were closed (branch clean and pushed), replaced, dismissed by hand, or are still open. Wire it next to the brief:
