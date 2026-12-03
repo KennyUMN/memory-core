@@ -180,3 +180,32 @@ async def test_rejected_input_does_not_open_circuit():
             await client.embed_passages(["x"])
     assert not client.is_circuit_open
     await client.aclose()
+
+
+async def test_background_timeouts_never_open_the_circuit_but_show_in_status():
+    def handler(request):
+        raise httpx.ReadTimeout("")
+    client = EmbedderClient(transport=httpx.MockTransport(handler))
+    for _ in range(CIRCUIT_BREAKER_FAILURES + 1):
+        with pytest.raises(httpx.ReadTimeout):
+            await client.embed_passages(["long memory"], background=True)
+    assert not client.is_circuit_open
+    status = client.status()
+    assert status["ok"] and status["last_error"] == "ReadTimeout: "
+    await client.aclose()
+
+
+async def test_status_turns_bad_on_query_failure_and_recovers_on_success():
+    fail = True
+    def handler(request):
+        if fail:
+            raise httpx.ConnectError("refused")
+        return httpx.Response(200, json=make_embedding_response(request.read() and ["q"]))
+    client = EmbedderClient(transport=httpx.MockTransport(handler))
+    with pytest.raises(httpx.ConnectError):
+        await client.embed_query("q")
+    assert client.status()["ok"] is False
+    fail = False
+    await client.embed_query("q")
+    assert client.status()["ok"] is True and client.status()["last_ok_at"]
+    await client.aclose()

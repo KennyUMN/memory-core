@@ -738,6 +738,27 @@ def test_weak_queries_leave_out_automatic_hook_recalls(tmp_path):
     assert weak == ["deliberate gap"]
 
 
+def test_usage_counts_keyword_only_recalls_apart_from_gaps(tmp_path):
+    db = LoggedDatabase(tmp_path / "test_degraded.db")
+    db._log("recall", scope="project:app", query="real gap", k=3, top_score=0.1)
+    db._log("recall", scope="project:app", query="embedder was down", k=3, top_score=0.0,
+            detail={"degraded": "bm25_only"})
+    stats = db.usage_stats(days=30)
+    assert stats["recalls"] == 2 and stats["degraded"] == 1
+    assert [w["query"] for w in stats["weak_queries"]] == ["real gap"]
+
+
+def test_pending_embeddings_counts_active_rows_without_vectors(tmp_path):
+    db = LoggedDatabase(tmp_path / "test_pending.db")
+    waiting = db.remember(["no vector yet"], [None], scope="global")["saved_ids"][0]
+    db.remember(["has vector"], [make_embedding(1)], scope="global")
+    retired = db.remember(["retired, no vector"], [None], scope="global")["saved_ids"][0]
+    db.forget(retired, reason="gone")
+    assert db.pending_embeddings() == 1
+    db.set_embedding(waiting, make_embedding(2))
+    assert db.pending_embeddings() == 0
+
+
 def test_active_projects_come_from_recent_traffic_with_look_alikes_folded(tmp_path):
     from datetime import datetime, timedelta, timezone
     db = LoggedDatabase(tmp_path / "test_active.db")

@@ -807,6 +807,12 @@ class MemoryDatabase:
             ).fetchall()
             return [(r["id"], r["content"]) for r in rows]
 
+    def pending_embeddings(self) -> int:
+        """Active memories still waiting for a vector; recall finds them by keywords only."""
+        with self._get_conn() as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE valid_to IS NULL AND embedding IS NULL").fetchone()[0]
+
     def set_embedding(self, memory_id: int, embedding: List[float]) -> None:
         emb_blob = vector_to_blob(embedding)
         with self._get_conn() as conn:

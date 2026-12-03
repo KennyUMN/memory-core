@@ -559,6 +559,7 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
 .attn .a-handoff { --ac: var(--ochre); }
 .attn .a-verify { --ac: var(--sea); }
 .attn .a-gaps { --ac: var(--stamp); }
+.attn .a-search { --ac: var(--stamp); }
 .attn .a-dormant { --ac: var(--plum); }
 .attn .a-merge { --ac: var(--moss); }
 .all-clear { margin: 0; font: italic var(--t-md)/1.4 var(--font-serif); color: var(--ink-2); }
@@ -1075,9 +1076,9 @@ function emptyP(text) { return h("p", { class: "empty" }, text); }
 
 const LOADERS = {
   async ledger() {
-    const [u, st, ev] = await Promise.all([api(`/api/v1/usage?days=${S.days}`), api("/api/v1/stats"), api(`/api/v1/events?limit=${TOPO.EVENTS}`)]);
+    const [u, st, ev, health] = await Promise.all([api(`/api/v1/usage?days=${S.days}`), api("/api/v1/stats"), api(`/api/v1/events?limit=${TOPO.EVENTS}`), embedderHealth()]);
     const corpus = await corpusFresh(st);
-    return (first) => { renderLedger(u, st, ev, first); renderAttention(st, u, corpus); renderTopo(corpus, ev.items || [], st); };
+    return (first) => { renderLedger(u, st, ev, first); renderAttention(st, u, corpus, health); renderTopo(corpus, ev.items || [], st); };
   },
   async stacks() {
     const corpus = await corpusFresh();
@@ -1137,13 +1138,14 @@ function renderLedger(u, st, ev, first) {
   rememberScores(ev.items);
   const N = (v) => h("strong", { class: "num" }, fmtN(v));
   const scopes = Object.keys(st.by_scope || {}).length;
-  const recalls = u.recalls || 0, confident = u.confident || 0, weak = Math.max(0, recalls - confident);
+  const recalls = u.recalls || 0, confident = u.confident || 0, weak = gapCount(u), degraded = u.degraded || 0;
   const parts = [];
   if (!st.active && !st.retired) parts.push("The core is empty. Cards appear here once an agent calls remember.");
   else parts.push("The core holds ", N(st.active), plural(st.active, " memory", " memories"), " across ", N(scopes), plural(scopes, " scope", " scopes"),
     ", with ", N(st.retired), " retired and kept on file. ");
   if (recalls) parts.push(`In the last ${u.days} days agents asked `, N(recalls), plural(recalls, " time", " times"), "; ", N(confident), " came back confident",
-    weak ? [" and ", N(weak), " found nothing solid."] : ".");
+    weak ? [" and ", N(weak), " found nothing solid"] : "",
+    degraded ? ["; ", N(degraded), " ran on keywords alone while the embedder was down."] : ".");
   else if (st.active || st.retired) parts.push(`No agent has recalled anything in the last ${u.days} days.`);
   $("abstract").replaceChildren(...parts.flat());
 
@@ -1167,13 +1169,29 @@ function renderLedger(u, st, ev, first) {
   renderLatest((ev.items || []).slice(0, LATEST_N));
 }
 
-function renderAttention(st, u, corpus) {
+// /health is public; a failed probe shows as unknown instead of breaking the ledger.
+async function embedderHealth() {
+  try {
+    const r = await fetch("/health", { cache: "no-store" });
+    return r.ok ? await r.json() : null;
+  } catch { return null; }
+}
+// Recalls that ran on keywords alone score 0 because the embedder was down, not because memory has a gap.
+function gapCount(u) { return Math.max(0, (u.recalls || 0) - (u.confident || 0) - (u.degraded || 0)); }
+
+function renderAttention(st, u, corpus, health) {
   const held = corpus.items.filter((m) => !m.valid_to);
   const handoffs = held.filter((m) => m.kind === "handoff");
   const batons = handoffs.filter((m) => (m.tags || []).includes("auto-git")).length;
-  const weak = Math.max(0, (u.recalls || 0) - (u.confident || 0));
+  const weak = gapCount(u);
+  const down = health && health.status === "degraded";
+  const pending = (health && health.pending_embeddings) || 0;
   const merges = (st.scope_merges || []).length;
   const cards = [
+    ["search", down ? Math.max(1, u.degraded || 0) : (u.degraded || 0),
+      down ? "embedder down now" : plural(u.degraded || 0, "keyword-only recall", "keyword-only recalls"),
+      down ? `${health.embedder.last_error || "circuit open"}${pending ? `, ${fmtN(pending)} cards unembedded` : ""}`
+        : `last ${u.days} days, vector search was off`, () => setView("recall")],
     ["handoff", handoffs.length, plural(handoffs.length, "open handoff", "open handoffs"),
       batons ? `${batons} ${plural(batons, "is a git baton", "are git batons")}` : "pick up or resolve", () => focusStacks("handoff")],
     ["verify", held.filter(needsVerify).length, "unchecked 30+ days", "verify or retire", () => focusStacks("verify")],

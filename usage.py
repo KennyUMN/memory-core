@@ -210,7 +210,8 @@ class LoggedDatabase(MemoryDatabase):
                 """SELECT COUNT(*) n, COALESCE(SUM(top_score >= ?), 0) confident,
                           COALESCE(SUM(served_chars), 0) served, COALESCE(SUM(baseline_chars), 0) baseline,
                           COALESCE(SUM(MAX(baseline_chars - served_chars, 0)), 0) saved,
-                          COALESCE(AVG(latency_ms), 0) avg_ms
+                          COALESCE(AVG(latency_ms), 0) avg_ms,
+                          COALESCE(SUM(json_extract(detail, '$.degraded') IS NOT NULL), 0) degraded
                    FROM events WHERE type IN ('recall', 'search_docs') AND ts >= ?""",
                 (CONFIDENT_SIM, since)).fetchone()
             lat = sorted(r[0] for r in conn.execute(
@@ -245,12 +246,13 @@ class LoggedDatabase(MemoryDatabase):
             weak = [dict(r) for r in conn.execute(
                 """SELECT ts, agent, scope, query, top_score FROM events
                    WHERE type = 'recall' AND source != 'hook'
+                     AND json_extract(detail, '$.degraded') IS NULL
                      AND (top_score IS NULL OR top_score < ?) AND ts >= ?
                    ORDER BY id DESC LIMIT 10""", (CONFIDENT_SIM, since))]
 
         return {
             "days": days, "confident_sim": CONFIDENT_SIM, "chars_per_token": CHARS_PER_TOKEN,
-            "recalls": row["n"], "confident": row["confident"],
+            "recalls": row["n"], "confident": row["confident"], "degraded": row["degraded"],
             "served_tokens": row["served"] // CHARS_PER_TOKEN,
             "baseline_tokens": row["baseline"] // CHARS_PER_TOKEN,
             "saved_tokens": row["saved"] // CHARS_PER_TOKEN,

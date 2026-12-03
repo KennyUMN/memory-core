@@ -4,11 +4,14 @@ import base64
 import array
 import math
 import httpx
-from typing import List, Union, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Union, Optional
 from config import EMBEDDING_API_URL, EMBEDDING_API_KEY, EMBEDDING_MODEL, EMBEDDING_DIM
 
 DEFAULT_TASK = "Given a question, retrieve relevant passages that answer the question"
 EMBEDDING_TIMEOUT = float(os.getenv("EMBEDDING_TIMEOUT", "8.0"))
+# Backfill batches carry long memories and nobody waits on them, so they get a wider timeout.
+EMBEDDING_BACKGROUND_TIMEOUT = float(os.getenv("EMBEDDING_BACKGROUND_TIMEOUT", "60.0"))
 CIRCUIT_BREAKER_FAILURES = 2
 CIRCUIT_BREAKER_RESET_TIMEOUT = 60.0
 # The service rejected the input itself (too long, malformed); it is still healthy.
@@ -60,10 +63,25 @@ class EmbedderClient:
         self._client: Optional[httpx.AsyncClient] = None
         self._consecutive_failures: int = 0
         self._circuit_open_until: float = 0.0
+        self.last_error: Optional[str] = None
+        self.last_error_at: Optional[str] = None
+        self.last_ok_at: Optional[str] = None
+        self._query_failing = False
 
     @property
     def is_circuit_open(self) -> bool:
         return time.monotonic() < self._circuit_open_until
+
+    def status(self) -> Dict[str, Any]:
+        """Whether queries can be embedded now, plus the last failure, for /health."""
+        return {"ok": not (self.is_circuit_open or self._query_failing), "circuit_open": self.is_circuit_open,
+                "last_ok_at": self.last_ok_at, "last_error": self.last_error, "last_error_at": self.last_error_at}
+
+    def _record_error(self, exc: BaseException, background: bool) -> None:
+        self._query_failing = self._query_failing or not background
+        # httpx timeouts stringify to "", so keep the type name.
+        self.last_error = f"{type(exc).__name__}: {exc}"[:300]
+        self.last_error_at = datetime.now(timezone.utc).isoformat()
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -92,7 +110,11 @@ class EmbedderClient:
 
         return normalize_vector(vec)
 
-    async def embed_passages(self, texts: List[str]) -> List[List[float]]:
+    async def embed_passages(self, texts: List[str], background: bool = False) -> List[List[float]]:
+        """Embed texts in batches of 16.
+
+        background=True is for the backfill: a wider timeout, and its failures never open the
+        circuit breaker, so a slow batch of long memories cannot knock interactive recall down to BM25."""
         if not texts:
             return []
 
@@ -104,6 +126,7 @@ class EmbedderClient:
         batch_size = 16
         all_embeddings = []
         client = self._get_client()
+        timeout = EMBEDDING_BACKGROUND_TIMEOUT if background else self.timeout
 
         try:
             for i in range(0, len(texts), batch_size):
@@ -113,7 +136,7 @@ class EmbedderClient:
                     "input": batch,
                     "encoding_format": "base64"
                 }
-                resp = await client.post(self.endpoint, headers=self.headers, json=payload)
+                resp = await client.post(self.endpoint, headers=self.headers, json=payload, timeout=timeout)
                 resp.raise_for_status()
                 data = resp.json()
                 items = sorted(data.get("data", []), key=lambda it: it.get("index", 0))
@@ -125,9 +148,13 @@ class EmbedderClient:
             # On success, reset failures and close breaker
             self._consecutive_failures = 0
             self._circuit_open_until = 0.0
+            self.last_ok_at = datetime.now(timezone.utc).isoformat()
+            self._query_failing = False
             return all_embeddings
         except Exception as exc:
             if not is_input_rejected(exc):
+                self._record_error(exc, background)
+            if not (background or is_input_rejected(exc)):
                 self._consecutive_failures += 1
                 if self._consecutive_failures >= self.failure_threshold:
                     self._circuit_open_until = time.monotonic() + self.recovery_timeout
