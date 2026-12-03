@@ -178,6 +178,16 @@ class LoggedDatabase(MemoryDatabase):
         active = self.active_projects()
         return {**profile, "active_projects": ", ".join(active)} if active else profile
 
+    def log_use(self, ids: List[int], *, injected: int, session_id: str = "") -> List[int]:
+        """Record which injected memories a session acted on; ids that no longer exist are dropped."""
+        if not ids:
+            return []
+        marks = ",".join("?" * len(ids))
+        with self._get_conn() as conn:
+            known = [r[0] for r in conn.execute(f"SELECT id FROM memories WHERE id IN ({marks}) ORDER BY id", ids)]
+        self._log("used", ids=known, detail={"injected": injected, "session_id": session_id})
+        return known
+
     def log_context_pack(self, *, scope=None, k=None, ids=(), served_chars=0, latency_ms=0.0,
                          open_handoffs=0, to_verify=0) -> None:
         """Record memories delivered by a session context pack so hits reflect startup briefings."""
@@ -245,6 +255,9 @@ class LoggedDatabase(MemoryDatabase):
                           COALESCE(SUM(json_extract(detail, '$.degraded') IS NOT NULL), 0) degraded
                    FROM events WHERE type IN ('recall', 'search_docs') AND ts >= ?""",
                 (CONFIDENT_SIM, since)).fetchone()
+            use = conn.execute(
+                """SELECT COALESCE(SUM(n_results), 0) used, COALESCE(SUM(json_extract(detail, '$.injected')), 0) injected
+                   FROM events WHERE type = 'used' AND ts >= ?""", (since,)).fetchone()
             lat = sorted(r[0] for r in conn.execute(
                 "SELECT latency_ms FROM events WHERE type IN ('recall', 'search_docs') AND ts >= ?", (since,)))
             p95 = lat[min(len(lat) - 1, int(len(lat) * 0.95))] if lat else 0
@@ -284,6 +297,7 @@ class LoggedDatabase(MemoryDatabase):
         return {
             "days": days, "confident_sim": CONFIDENT_SIM, "chars_per_token": CHARS_PER_TOKEN,
             "recalls": row["n"], "confident": row["confident"], "degraded": row["degraded"],
+            "used": use["used"], "injected": use["injected"],
             "served_tokens": row["served"] // CHARS_PER_TOKEN,
             "baseline_tokens": row["baseline"] // CHARS_PER_TOKEN,
             "saved_tokens": row["saved"] // CHARS_PER_TOKEN,

@@ -515,6 +515,13 @@ class ForgetRequest(BaseModel):
 class RestoreRequest(BaseModel):
     id: int
 
+MAX_USED_IDS = 100
+
+class UsedRequest(BaseModel):
+    ids: Annotated[List[Annotated[int, Field(gt=0)]], Field(max_length=MAX_USED_IDS)]
+    injected: Annotated[int, Field(ge=0, le=10_000)]
+    session_id: Annotated[str, StringConstraints(max_length=128)] = ""
+
 class VerifyRequest(BaseModel):
     id: int
     ok: bool = True
@@ -672,6 +679,12 @@ def restore_api(req: RestoreRequest, agent: str = Depends(verify_token)):
     if was is None:
         raise HTTPException(status_code=404, detail=f"memory #{req.id} is missing or not retired")
     return {"id": req.id, "restored": True, "was": was}
+
+
+@app.post("/api/v1/used")
+def used_api(req: UsedRequest, agent: str = Depends(verify_token)):
+    """Record the memories a session acted on after they were injected into its context."""
+    return {"logged": db.log_use(sorted(set(req.ids)), injected=req.injected, session_id=req.session_id)}
 
 
 @app.post("/api/v1/forget")
