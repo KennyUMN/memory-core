@@ -583,3 +583,18 @@ async def test_backfill_retries_a_timed_out_batch_row_by_row(fake_db, monkeypatc
     assert await backfill_embeddings_once() == 2
     assert [mid for mid, _ in fake_db.set_embedding_calls] == [1, 3]
     assert server.backfill_rejected == {2}
+
+
+async def test_restore_api_returns_404_for_an_active_memory(tmp_path, monkeypatch):
+    from usage import LoggedDatabase
+    real = LoggedDatabase(tmp_path / "restore.db")
+    monkeypatch.setattr(server, "db", real)
+    mid = real.remember(["fact"], [None], scope="global")["saved_ids"][0]
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        assert (await client.post("/api/v1/restore", json={"id": mid}, headers=AUTH_HEADER)).status_code == 404
+        real.forget(mid, reason="wrong")
+        body = (await client.post("/api/v1/restore", json={"id": mid}, headers=AUTH_HEADER)).json()
+        assert body == {"id": mid, "restored": True, "was": "wrong"}
+        changes = (await client.get("/api/v1/changes?days=7", headers=AUTH_HEADER)).json()
+    assert changes["retired"] == [] and changes["restored"][0]["ids"] == [mid]

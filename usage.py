@@ -11,7 +11,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from database import MemoryDatabase, canonical_scope, recall_excluded_kinds, redact_secrets
+from database import BULK_KINDS, MemoryDatabase, canonical_scope, recall_excluded_kinds, redact_secrets
 
 log = logging.getLogger("memory-core.usage")
 
@@ -25,6 +25,9 @@ RECALL_TYPES = ("recall", "search_docs", "context_pack")
 ACTIVE_WINDOW_DAYS = 14
 ACTIVE_PROJECTS_LIMIT = 5
 PROJECT_PREFIX = "project:"
+CHANGES_DAYS = 7
+MAX_CHANGES = 200
+DEGRADED_GAP = timedelta(minutes=15)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -58,6 +61,18 @@ RECALLED_IDS = """
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _windows(stamps: List[str]) -> List[Dict[str, Any]]:
+    """Fold sorted timestamps into stretches, starting a new one after a quiet gap of DEGRADED_GAP."""
+    out: List[Dict[str, Any]] = []
+    for ts in stamps:
+        t = datetime.fromisoformat(ts)
+        if out and t - datetime.fromisoformat(out[-1]["end"]) <= DEGRADED_GAP:
+            out[-1]["end"], out[-1]["recalls"] = ts, out[-1]["recalls"] + 1
+        else:
+            out.append({"start": ts, "end": ts, "recalls": 1})
+    return out[::-1]
 
 
 def _scrub(v):
@@ -191,6 +206,12 @@ class LoggedDatabase(MemoryDatabase):
         self._log("merge_scope", scope=target.strip(), detail={"source": source.strip(), "moved": moved})
         return moved
 
+    def restore(self, memory_id):
+        reason = super().restore(memory_id)
+        if reason is not None:
+            self._log("restore", ids=[memory_id], detail={"was": reason})
+        return reason
+
     def verify(self, memory_id):
         ok = super().verify(memory_id)
         self._log("verify", ids=[memory_id], detail={"verified": ok})
@@ -260,6 +281,39 @@ class LoggedDatabase(MemoryDatabase):
             "per_day": list(per_day.values()), "by_agent": by_agent, "by_scope": by_scope,
             "top_memories": top, "never_recalled": never, "weak_queries": weak,
         }
+
+    def changes(self, days: int = CHANGES_DAYS) -> Dict[str, Any]:
+        """What changed in memory without the user: retirements (with who and why), restores, scope merges,
+        and the stretches when recall ran on keywords alone. Bulk kinds stay out; skill syncs are noise here."""
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        bulk = ",".join("?" * len(BULK_KINDS))
+        with self._get_conn() as conn:
+            retired = [dict(r) for r in conn.execute(
+                f"""SELECT id, kind, scope, content, valid_to, retired_reason FROM memories
+                    WHERE valid_to >= ? AND kind NOT IN ({bulk}) ORDER BY valid_to DESC LIMIT ?""",
+                (since, *BULK_KINDS, MAX_CHANGES))]
+            by = {}
+            for r in conn.execute(
+                    """SELECT agent, result_ids, json_extract(detail, '$.supersedes') sup, type FROM events
+                       WHERE type IN ('forget', 'remember') AND ts >= ? ORDER BY id""", (since,)):
+                ids = [r["sup"]] if r["type"] == "remember" else json.loads(r["result_ids"])
+                for mid in ids:
+                    if mid is not None:
+                        by[mid] = r["agent"]
+            events = {t: [] for t in ("restore", "merge_scope")}
+            for r in conn.execute(
+                    "SELECT ts, type, agent, scope, result_ids, detail FROM events "
+                    "WHERE type IN ('restore', 'merge_scope') AND ts >= ? ORDER BY id DESC LIMIT ?",
+                    (since, MAX_CHANGES)):
+                events[r["type"]].append({"ts": r["ts"], "agent": r["agent"], "scope": r["scope"],
+                                          "ids": json.loads(r["result_ids"]), **json.loads(r["detail"])})
+            degraded_ts = [r[0] for r in conn.execute(
+                "SELECT ts FROM events WHERE type IN ('recall', 'search_docs') AND ts >= ? "
+                "AND json_extract(detail, '$.degraded') IS NOT NULL ORDER BY ts", (since,))]
+        for m in retired:
+            m["by"] = by.get(m["id"])
+        return {"days": days, "retired": retired, "restored": events["restore"],
+                "merges": events["merge_scope"], "degraded": _windows(degraded_ts)}
 
     def events(self, type_=None, agent=None, limit=50, offset=0) -> Dict[str, Any]:
         where, params = [], []
