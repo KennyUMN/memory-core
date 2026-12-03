@@ -264,6 +264,8 @@ main { grid-area: main; min-width: 0; max-width: 76rem; padding: var(--sp-6) var
 .latest .sum { overflow-wrap: anywhere; font-size: 0.97rem; }
 .latest time { font: var(--t-xs) var(--font-mono); color: var(--ink-3); white-space: nowrap; }
 .more { margin-top: var(--sp-4); }
+.changes li { grid-template-columns: 5.75rem minmax(0, 1fr) auto auto; }
+.changes .why { color: var(--ink-3); font: var(--t-xs) var(--font-mono); }
 
 .stamp {
   display: inline-block; justify-self: start; padding: 4px 6px 3px; border: 1.5px solid currentColor; border-radius: 2px;
@@ -725,6 +727,10 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
           <div class="slot" id="merges"></div>
         </article>
         <article class="sheet">
+          <h3>Changed on its own <small>last 7 days</small></h3>
+          <div class="slot" id="changes"></div>
+        </article>
+        <article class="sheet">
           <h3>Last heard</h3>
           <div class="slot" id="latest"></div>
           <button class="btn more" type="button" id="toLog">Open the full log</button>
@@ -1076,9 +1082,9 @@ function emptyP(text) { return h("p", { class: "empty" }, text); }
 
 const LOADERS = {
   async ledger() {
-    const [u, st, ev, health] = await Promise.all([api(`/api/v1/usage?days=${S.days}`), api("/api/v1/stats"), api(`/api/v1/events?limit=${TOPO.EVENTS}`), embedderHealth()]);
+    const [u, st, ev, health, ch] = await Promise.all([api(`/api/v1/usage?days=${S.days}`), api("/api/v1/stats"), api(`/api/v1/events?limit=${TOPO.EVENTS}`), embedderHealth(), api("/api/v1/changes?days=7")]);
     const corpus = await corpusFresh(st);
-    return (first) => { renderLedger(u, st, ev, first); renderAttention(st, u, corpus, health); renderTopo(corpus, ev.items || [], st); };
+    return (first) => { renderLedger(u, st, ev, first); renderChanges(ch); renderAttention(st, u, corpus, health); renderTopo(corpus, ev.items || [], st); };
   },
   async stacks() {
     const corpus = await corpusFresh();
@@ -1323,6 +1329,51 @@ function summary(e) {
     return `Saved ${fmtN(f)} ${plural(f, "fact", "facts")}: ${q}`;
   }
   return `${q} → ${fmtN(e.n_results ?? 0)} ${plural(e.n_results, "result", "results")}${e.top_score == null ? "" : `, best ${fmtScore(e.top_score)}`}`;
+}
+
+/* ---------- changes ---------- */
+
+const CHANGES_SHOWN = 25, CHANGE_GROUP_MIN = 3;
+
+// One row per retirement, restore, merge and keyword-only stretch, newest first. Retirements that share a
+// reason and agent fold into one row once there are CHANGE_GROUP_MIN of them (bulk syncs, sweeps).
+function changeRows(ch) {
+  const groups = new Map();
+  for (const m of ch.retired || []) {
+    const key = (m.retired_reason || "") + "\u0000" + (m.by || "");
+    groups.set(key, [...(groups.get(key) || []), m]);
+  }
+  const rows = [];
+  for (const ms of groups.values()) {
+    if (ms.length >= CHANGE_GROUP_MIN) rows.push({ ts: ms[0].valid_to, kind: "retired", text: `${fmtN(ms.length)} memories retired`, why: whyLine(ms[0]) });
+    else for (const m of ms) rows.push({ ts: m.valid_to, kind: "retired", text: `#${m.id} [${m.scope}] ${clip(m.content, 140)}`, why: whyLine(m), undo: m.id });
+  }
+  for (const r of ch.restored || []) rows.push({ ts: r.ts, kind: "restored", text: `#${(r.ids || [])[0]} brought back`, why: `was: ${r.was || "retired"} · ${r.agent}` });
+  for (const r of ch.merges || []) rows.push({ ts: r.ts, kind: "merged", text: `${r.source} → ${r.scope}`, why: `${fmtN(r.moved)} moved · ${r.agent}` });
+  for (const w of ch.degraded || []) rows.push({ ts: w.end, kind: "degraded", text: `Search ran on keywords alone for ${fmtN(w.recalls)} ${plural(w.recalls, "recall", "recalls")}`, why: `since ${fmtAbs(w.start)}` });
+  return rows.sort((a, b) => (a.ts < b.ts ? 1 : -1));
+}
+function whyLine(m) { return [m.retired_reason || "no reason given", m.by].filter(Boolean).join(" · "); }
+
+function renderChanges(ch) {
+  const rows = changeRows(ch);
+  if (!rows.length) { $("changes").replaceChildren(emptyP("Nothing changed without you this week.")); return; }
+  const shown = rows.slice(0, CHANGES_SHOWN);
+  put($("changes"), h("ol", { class: "latest changes" }, shown.map((r) =>
+    h("li", null, stamp(r.kind === "retired" ? "retired" : r.kind === "degraded" ? "forget" : "other", r.kind),
+      h("span", { class: "sum" }, r.text, h("br"), h("span", { class: "why" }, r.why)), timeEl(r.ts),
+      r.undo ? h("button", { type: "button", class: "btn small", title: `Bring #${r.undo} back`, onclick: () => restoreMemory(r.undo) }, "Undo") : h("span")))),
+    rows.length > shown.length ? h("p", { class: "fine" }, `and ${fmtN(rows.length - shown.length)} more`) : null);
+}
+
+async function restoreMemory(id) {
+  try {
+    await apiSend("POST", "/api/v1/restore", { id });
+    S.corpus = null;
+    load();
+  } catch (err) {
+    alert(`Could not bring #${id} back: ${err.message}`);
+  }
 }
 
 function renderLatest(items) {

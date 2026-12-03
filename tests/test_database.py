@@ -781,3 +781,46 @@ def test_profile_keeps_stored_active_projects_without_recent_traffic(tmp_path):
     db = LoggedDatabase(tmp_path / "test_quiet.db")
     db.set_profile("active_projects", "hand-set")
     assert db.get_profile() == {"active_projects": "hand-set"}
+
+
+def test_changes_lists_retirements_with_who_and_why_and_undo_brings_them_back(tmp_path):
+    from usage import current_agent
+    db = LoggedDatabase(tmp_path / "test_changes.db")
+    fact = db.remember(["Deploys use scp."], [make_embedding(1)], scope="project:app")["saved_ids"][0]
+    skill = db.remember(["skill body"], [make_embedding(2)], scope="skills-archive", kind="skill")["saved_ids"][0]
+    old = db.remember(["Port is 8000."], [make_embedding(3)], scope="project:app")["saved_ids"][0]
+    token = current_agent.set("claude-laptop")
+    try:
+        db.forget(fact, reason="replaced by a newer git baton")
+        db.remember(["Port is 8420."], [make_embedding(4)], scope="project:app", supersedes=old)
+    finally:
+        current_agent.reset(token)
+    db.forget(skill, reason="removed from upstream repo")
+
+    changes = db.changes(days=7)
+    retired = {m["id"]: m for m in changes["retired"]}
+    assert set(retired) == {fact, old}
+    assert retired[fact]["by"] == "claude-laptop" and retired[fact]["retired_reason"] == "replaced by a newer git baton"
+    assert retired[old]["by"] == "claude-laptop" and retired[old]["retired_reason"].startswith("superseded by #")
+
+    assert db.restore(fact) == "replaced by a newer git baton"
+    assert db.restore(fact) is None
+    assert fact in {m["id"] for m in db.recent("project:app", limit=10)}
+    changes = db.changes(days=7)
+    assert fact not in {m["id"] for m in changes["retired"]}
+    assert changes["restored"][0]["ids"] == [fact] and changes["restored"][0]["was"] == "replaced by a newer git baton"
+
+
+def test_changes_fold_keyword_only_recalls_into_windows(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    db = LoggedDatabase(tmp_path / "test_windows.db")
+    now = datetime.now(timezone.utc)
+    stamps = [now - timedelta(hours=5), now - timedelta(hours=5) + timedelta(minutes=10), now - timedelta(hours=1)]
+    with db._get_conn() as conn:
+        for ts in stamps:
+            conn.execute("INSERT INTO events (ts, type, agent, source, detail) VALUES (?, 'recall', 'a', 'mcp', ?)",
+                         (ts.isoformat(), '{"degraded": "bm25_only"}'))
+        conn.execute("INSERT INTO events (ts, type, agent, source) VALUES (?, 'recall', 'a', 'mcp')", (now.isoformat(),))
+    windows = db.changes(days=7)["degraded"]
+    assert [w["recalls"] for w in windows] == [1, 2]
+    assert windows[1]["start"] == stamps[0].isoformat() and windows[1]["end"] == stamps[1].isoformat()

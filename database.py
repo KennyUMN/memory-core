@@ -659,6 +659,16 @@ class MemoryDatabase:
             )
             return cur.rowcount > 0
 
+    def restore(self, memory_id: int) -> Optional[str]:
+        """Bring a retired memory back; returns the reason it had been retired, or None if it was not retired."""
+        with self._get_conn() as conn:
+            row = conn.execute("SELECT retired_reason FROM memories WHERE id = ? AND valid_to IS NOT NULL",
+                               (memory_id,)).fetchone()
+            if row is None:
+                return None
+            conn.execute("UPDATE memories SET valid_to = NULL, retired_reason = NULL WHERE id = ?", (memory_id,))
+            return row["retired_reason"] or ""
+
     def verify(self, memory_id: int) -> bool:
         """Stamp an active memory as confirmed true now; False if it is missing or retired."""
         now = datetime.now(timezone.utc).isoformat()

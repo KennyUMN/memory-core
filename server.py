@@ -18,7 +18,7 @@ from config import HOST, PORT, TOKENS
 from embedder import EmbedderClient, EmbeddingError, CircuitOpenError, is_input_rejected
 from reranker import RerankerClient, RerankError, RERANK_CANDIDATES
 from database import BULK_KINDS, redact_secrets, SupersedeError
-from usage import LoggedDatabase, current_agent, current_source
+from usage import CHANGES_DAYS, LoggedDatabase, current_agent, current_source
 import os
 import skills
 
@@ -31,6 +31,7 @@ PACK_TO_VERIFY = 3
 BACKFILL_INTERVAL = 60.0
 BACKFILL_BATCH_SIZE = 32
 DEFAULT_DELTA_LIMIT, MAX_DELTA_LIMIT = 50, 500
+MAX_CHANGES_DAYS = 90
 CONFLICT_HINT = (
     "Similar active memories exist in this scope; if your new fact replaces or "
     "contradicts one, call memory_forget(id, reason) on the outdated id."
@@ -507,6 +508,9 @@ class ForgetRequest(BaseModel):
     id: int
     reason: str = ""
 
+class RestoreRequest(BaseModel):
+    id: int
+
 class VerifyRequest(BaseModel):
     id: int
     ok: bool = True
@@ -652,6 +656,19 @@ def delta_api(since: str, scope: str = "all", limit: int = DEFAULT_DELTA_LIMIT,
         return db.delta(since=since, scope=scope, limit=max(1, min(limit, MAX_DELTA_LIMIT)))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+@app.get("/api/v1/changes")
+def changes_api(days: int = CHANGES_DAYS, agent: str = Depends(verify_token)):
+    return db.changes(days=min(max(days, 1), MAX_CHANGES_DAYS))
+
+
+@app.post("/api/v1/restore")
+def restore_api(req: RestoreRequest, agent: str = Depends(verify_token)):
+    was = db.restore(req.id)
+    if was is None:
+        raise HTTPException(status_code=404, detail=f"memory #{req.id} is missing or not retired")
+    return {"id": req.id, "restored": True, "was": was}
+
 
 @app.post("/api/v1/forget")
 def forget_api(req: ForgetRequest, agent: str = Depends(verify_token)):
