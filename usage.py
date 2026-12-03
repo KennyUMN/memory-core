@@ -133,16 +133,26 @@ class LoggedDatabase(MemoryDatabase):
         results = super().recall(query, query_embedding, scope=scope, kinds=kinds, k=k,
                                  include_superseded=include_superseded, exclude_kinds=exclude_kinds,
                                  include_global=include_global)
+        self.log_recall(results, query=query, query_embedding=query_embedding, k=k, scope=scope, kinds=kinds,
+                        exclude_kinds=exclude_kinds, latency_ms=(time.perf_counter() - start) * 1000)
+        return results
+
+    def recall_candidates(self, query, query_embedding, **filters):
+        """Recall without an event, for callers that reorder the rows and log what they return."""
+        return super().recall(query, query_embedding, **filters)
+
+    def log_recall(self, results, *, query, query_embedding, k, scope=None, kinds=None, exclude_kinds=None,
+                   latency_ms=0.0, **_filters) -> None:
+        """Record one recall with the rows the caller actually received."""
         self._log(
             "search_docs" if kinds == ["doc_chunk"] else "recall",
             scope=scope, query=query, k=k, ids=[r["id"] for r in results],
             top_score=max((r["similarity"] for r in results), default=None),
             served_chars=sum(len(r["content"]) for r in results),
             baseline_chars=self._baseline_chars(scope, kinds, exclude_kinds),
-            latency_ms=(time.perf_counter() - start) * 1000,
+            latency_ms=latency_ms,
             detail={"degraded": "bm25_only"} if query_embedding is None else None,
         )
-        return results
 
     def active_projects(self, days: int = ACTIVE_WINDOW_DAYS, limit: int = ACTIVE_PROJECTS_LIMIT) -> List[str]:
         """Project names with the most memory traffic in the last `days`, busiest first.

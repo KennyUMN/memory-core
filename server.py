@@ -76,14 +76,18 @@ async def recall_ranked(query: str, q_emb: Optional[List[float]], k: int, **filt
     Falls back to the fused RRF order when the reranker is off or fails."""
     if not reranker.enabled:
         return await asyncio.to_thread(db.recall, query=query, query_embedding=q_emb, k=k, **filters)
-    candidates = await asyncio.to_thread(db.recall, query=query, query_embedding=q_emb,
+    start = time.perf_counter()
+    candidates = await asyncio.to_thread(db.recall_candidates, query=query, query_embedding=q_emb,
                                          k=max(k, RERANK_CANDIDATES), **filters)
     try:
         ranked = await reranker.rerank(query, [c["content"] for c in candidates])
+        results = [{**candidates[i], "rerank_score": round(score, 4)} for i, score in ranked[:k]]
     except RerankError as exc:
         log.warning("rerank unavailable, keeping RRF order: %s", exc)
-        return candidates[:k]
-    return [{**candidates[i], "rerank_score": round(score, 4)} for i, score in ranked[:k]]
+        results = candidates[:k]
+    await asyncio.to_thread(db.log_recall, results, query=query, query_embedding=q_emb, k=k,
+                            latency_ms=(time.perf_counter() - start) * 1000, **filters)
+    return results
 
 
 async def with_scope_hint(payload: Dict[str, Any], scope: Optional[str]) -> Dict[str, Any]:

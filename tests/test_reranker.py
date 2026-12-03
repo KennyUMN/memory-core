@@ -56,6 +56,11 @@ class StubDb:
         self.calls.append(kwargs)
         return self.rows[:kwargs["k"]]
 
+    recall_candidates = recall
+
+    def log_recall(self, results: List[Dict[str, Any]], **kwargs: Any) -> None:
+        pass
+
 
 async def test_recall_ranked_widens_pool_and_reorders(monkeypatch):
     stub = StubDb(RERANK_CANDIDATES)
