@@ -169,16 +169,21 @@ async def build_context_pack(scope: str, query: Optional[str], k: int,
 backfill_rejected: set = set()
 
 
+def too_big(exc: BaseException) -> bool:
+    """A batch the embedder refused or could not finish in time; retrying row by row finds the culprit."""
+    return is_input_rejected(exc) or isinstance(exc, httpx.TimeoutException)
+
+
 async def embed_each(missing: List[Tuple[int, str]]) -> List[Tuple[int, List[float]]]:
-    """Embed rows one at a time after a batch was rejected, setting aside the rows that fail alone."""
+    """Embed rows one at a time after a batch failed, setting aside the rows that fail alone."""
     pairs = []
     for mem_id, text in missing:
         try:
             pairs.append((mem_id, (await embedder.embed_passages([text], background=True))[0]))
-        except httpx.HTTPStatusError as exc:
-            if not is_input_rejected(exc):
+        except httpx.HTTPError as exc:
+            if not too_big(exc):
                 raise
-            log.warning("embedder rejected memory #%s; skipping it until restart: %s", mem_id, exc)
+            log.warning("embedder rejected memory #%s; skipping it until restart: %r", mem_id, exc)
             backfill_rejected.add(mem_id)
     return pairs
 
@@ -198,8 +203,8 @@ async def backfill_embeddings_once() -> int:
         try:
             embeddings = await embedder.embed_passages([text for _, text in missing], background=True)
             pairs = [(mem_id, emb) for (mem_id, _), emb in zip(missing, embeddings)]
-        except httpx.HTTPStatusError as exc:
-            if not is_input_rejected(exc):
+        except httpx.HTTPError as exc:
+            if not too_big(exc):
                 raise
             pairs = await embed_each(missing)
 

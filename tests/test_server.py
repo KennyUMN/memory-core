@@ -567,3 +567,19 @@ async def test_recall_marks_keyword_only_results_as_degraded(fake_db, monkeypatc
 
     monkeypatch.setattr(server.embedder, "embed_query", embedding)
     assert "degraded" not in await memory_recall("q")
+
+
+async def test_backfill_retries_a_timed_out_batch_row_by_row(fake_db, monkeypatch):
+    fake_db.missing = [(1, "short"), (2, "huge"), (3, "short too")]
+    monkeypatch.setattr(server, "backfill_rejected", set())
+    monkeypatch.setattr(server.embedder, "_circuit_open_until", 0.0)
+
+    async def embed(texts, background=False):
+        if len(texts) > 1 or texts == ["huge"]:
+            raise httpx.ReadTimeout("")
+        return [[0.1] * 1024]
+
+    monkeypatch.setattr(server.embedder, "embed_passages", embed)
+    assert await backfill_embeddings_once() == 2
+    assert [mid for mid, _ in fake_db.set_embedding_calls] == [1, 3]
+    assert server.backfill_rejected == {2}
