@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from session_context import DATA_NOTICE, _clip, project_scope  # noqa: E402
+from session_context import CLIP_HINT, DATA_NOTICE, _clip, any_clipped, project_scope  # noqa: E402
 
 REQUEST_TIMEOUT = 3.0
 RECALL_K = 3
@@ -71,6 +71,8 @@ def render(scope: str, facts: List[Dict[str, Any]]) -> str:
     if not facts:
         return ""
     lines = [f"memory-core recall for this prompt ({scope}):", f"  {DATA_NOTICE}"]
+    if any_clipped(facts):
+        lines.append(f"  {CLIP_HINT}")
     lines += [f"  #{f['id']} [{f['scope']}] {_clip(f['content'])}" for f in facts]
     return "\n".join(lines)
 

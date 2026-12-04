@@ -232,6 +232,13 @@ class LoggedDatabase(MemoryDatabase):
             self._log("restore", ids=[memory_id], detail={"was": reason})
         return reason
 
+    def get_many(self, ids):
+        out = super().get_many(ids)
+        self._log("get", ids=[m["id"] for m in out["memories"]],
+                  served_chars=sum(len(m["content"]) for m in out["memories"]),
+                  detail={"missing": out["missing"]})
+        return out
+
     def verify(self, memory_id):
         ok = super().verify(memory_id)
         self._log("verify", ids=[memory_id], detail={"verified": ok})

@@ -31,6 +31,7 @@ PACK_TO_VERIFY = 3
 BACKFILL_INTERVAL = 60.0
 BACKFILL_BATCH_SIZE = 32
 DEFAULT_DELTA_LIMIT, MAX_DELTA_LIMIT = 50, 500
+MAX_GET_IDS = 50
 MAX_CHANGES_DAYS = 90
 CONFLICT_HINT = (
     "Similar active memories exist in this scope; if your new fact replaces or "
@@ -474,6 +475,18 @@ def memory_delta(since: str, scope: str = "all", limit: int = DEFAULT_DELTA_LIMI
         return db.delta(since=since, scope=scope, limit=max(1, min(limit, MAX_DELTA_LIMIT)))
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
+
+@mcp.tool()
+def memory_get(ids: List[int]) -> Dict[str, Any]:
+    """Full text of memories by id, e.g. the #ids in a startup brief whose lines end in [~N tok].
+    Retired memories come back with valid_to and retired_reason set; unknown ids are listed under missing.
+
+    Args:
+        ids: Memory ids to fetch (1 to 50)
+    """
+    if not 1 <= len(ids) <= MAX_GET_IDS:
+        raise ToolError(f"ids must hold 1 to {MAX_GET_IDS} memory ids")
+    return db.get_many(ids)
 
 
 # --- REST API & Pydantic Schemas ---

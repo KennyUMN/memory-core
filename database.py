@@ -900,6 +900,19 @@ class MemoryDatabase:
                 "source": json.loads(m["source"] or "{}")
             }
 
+    def get_many(self, ids: Sequence[int]) -> Dict[str, Any]:
+        """Full rows for the given ids in request order, retired ones included, plus ids not found."""
+        wanted = list(dict.fromkeys(ids))
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT id, kind, scope, content, source, tags, created_by, valid_from, valid_to, verified_at, "
+                f"retired_reason FROM memories WHERE id IN ({','.join('?' * len(wanted))})", wanted
+            ).fetchall() if wanted else []
+        found = {r["id"]: {**dict(r), "tags": json.loads(r["tags"] or "[]"),
+                           "source": json.loads(r["source"] or "{}")} for r in rows}
+        return {"memories": [found[i] for i in wanted if i in found],
+                "missing": [i for i in wanted if i not in found]}
+
     def stats(self, days: int = 30) -> Dict[str, Any]:
         with self._get_conn() as conn:
             one = lambda sql, *a: conn.execute(sql, a).fetchone()[0]

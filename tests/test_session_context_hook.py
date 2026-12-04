@@ -146,3 +146,15 @@ def test_main_prints_additional_context_and_always_exits_zero(tmp_path, monkeypa
     assert hook.main() == 0
     captured = capsys.readouterr()
     assert captured.out == "" and "memory-core context skipped" in captured.err
+
+
+def test_clipped_facts_carry_a_token_cost_and_a_fetch_hint():
+    long = {"id": 7, "scope": SCOPE, "content": "y" * 400}
+    text = hook.render(SCOPE, pack(memories=[long]))
+    assert "[~100 tok]" in text
+    assert hook.CLIP_HINT in text
+
+
+def test_short_facts_get_no_marker_or_hint():
+    text = hook.render(SCOPE, pack(to_verify=STALE))
+    assert "tok]" not in text and hook.CLIP_HINT not in text
