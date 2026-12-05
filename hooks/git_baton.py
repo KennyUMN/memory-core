@@ -84,6 +84,23 @@ def baton_commit(memory: Dict[str, Any]) -> Optional[str]:
     return match.group(1) if match and UNCOMMITTED_MARK not in content else None
 
 
+def left_behind_commit(cwd: str, memory: Dict[str, Any], state: Dict[str, Any]) -> Optional[str]:
+    """The commit that resolves a baton this checkout wrote on another branch, or None.
+
+    Git carries uncommitted changes across a branch switch, so once this checkout has no uncommitted
+    or stashed changes, the files such a baton listed were committed or dropped. What is left is its
+    branch: the local tip when the branch still exists, else the commit the baton names."""
+    tags = memory.get("tags") or []
+    if BATON_TAG not in tags or state["dirty"] or f"checkout:{state['checkout']}" not in tags:
+        return None
+    branch = next((t[len("branch:"):] for t in tags if t.startswith("branch:")), None)
+    if branch in (None, state["branch"]) or _git(cwd, "stash", "list"):
+        return None
+    match = TEXT_COMMIT.search(memory.get("content") or "")
+    tip = _git(cwd, "rev-parse", "--verify", "-q", "--short", f"refs/heads/{branch}")
+    return tip or (match.group(1) if match else None)
+
+
 def default_branch_ref(cwd: str) -> Optional[str]:
     """The remote default branch as already fetched (no network), e.g. origin/main."""
     head = _git(cwd, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD")

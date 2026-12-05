@@ -74,7 +74,7 @@ def test_run_skips_short_prompts_slash_commands_and_missing_config(tmp_path, mon
     repo = git_repo(tmp_path)
     calls = []
     payload = "<task-notification>\n<task-id>b0151pu90</task-id>\n<status>completed</status>"
-    for prompt in ("lanjut", "/next-up find ideas for this repo", "   ", payload):
+    for prompt in ("fix it", "/next-up find ideas for this repo", "   ", payload):
         assert hook.run(stdin(repo, prompt=prompt), ENV, fake_call([RELEVANT], calls)) == ""
     assert hook.run(stdin(repo), {}, fake_call([RELEVANT], calls)) == ""
     assert hook.run(stdin(tmp_path), ENV, fake_call([RELEVANT], calls)) == ""  # not a git repo
@@ -135,3 +135,54 @@ def test_recall_request_is_labeled_as_hook_traffic(monkeypatch):
     hook.recall("http://memory.test:8420/", "t", {"query": "q"})
     assert seen["url"] == "http://memory.test:8420/api/v1/recall"
     assert seen["headers"]["x-memory-source"] == "hook"
+
+
+class FakeBrowse:
+    """Serves browse pages: handoffs for kind=handoff, everything newest first otherwise."""
+
+    def __init__(self, items):
+        self.items, self.paths = items, []
+
+    def __call__(self, url, token, path):
+        self.paths.append(path)
+        assert path.startswith("/api/v1/browse?") and "scope=project%3Ademo" in path
+        kind = "handoff" if "kind=handoff" in path else None
+        return {"items": [m for m in self.items if kind is None or m["kind"] == kind]}
+
+
+HANDOFF = {"id": 30, "kind": "handoff", "scope": SCOPE, "content": "Deploy cce4efa to the homeserver."}
+RECENT = {"id": 29, "kind": "fact", "scope": SCOPE, "content": "memory_get returns full text by id."}
+
+
+def no_recall(url, token, body):
+    raise AssertionError("a resume prompt must not run a semantic recall")
+
+
+def test_is_resume_matches_short_continue_prompts_only():
+    for prompt in ["lanjut", "Lanjutkan!", "continue", "gas", "where did we leave off?", "lanjut yang tadi ya"]:
+        assert hook.is_resume(prompt), prompt
+    for prompt in ["gas price of ethereum today please", "continue reading the docs about the auth flow now",
+                   "fix the bug", "<task-notification>lanjut"]:
+        assert not hook.is_resume(prompt), prompt
+
+
+def test_resume_prompt_injects_open_handoffs_and_newest_memories_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    browse = FakeBrowse([HANDOFF, RECENT])
+    text = hook.run(stdin(git_repo(tmp_path), prompt="lanjut"), ENV, no_recall, browse)
+    assert text.index(hook.DATA_NOTICE) < text.index("Open handoffs") < text.index("#30 [handoff] Deploy")
+    assert text.index("Newest memories") < text.index("#29 [fact] memory_get")
+    assert text.count("#30") == 1
+    assert hook.run(stdin(tmp_path / "demo", prompt="continue"), ENV, no_recall, browse) == ""
+
+
+def test_resume_prompt_is_silent_when_the_repo_holds_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    assert hook.run(stdin(git_repo(tmp_path), prompt="lanjut"), ENV, no_recall, FakeBrowse([])) == ""
+
+
+def test_short_prompts_that_are_not_resumes_still_skip_the_server(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    def unreachable(*args):
+        raise AssertionError("no request expected")
+    assert hook.run(stdin(git_repo(tmp_path), prompt="fix the bug"), ENV, unreachable, unreachable) == ""

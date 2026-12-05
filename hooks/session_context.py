@@ -120,7 +120,7 @@ def _retire_reason(cwd: str, handoff: Dict[str, Any], state: Dict[str, Any], ref
     """Why a git baton is resolved (its own branch is clean, or its commit landed in ref), or None."""
     if git_baton.is_clean(state) and git_baton.is_own_baton(handoff, state):
         return git_baton.clean_reason(state["branch"])
-    sha = git_baton.baton_commit(handoff)
+    sha = git_baton.baton_commit(handoff) or git_baton.left_behind_commit(cwd, handoff, state)
     if sha and ref and git_baton.landed_in(cwd, sha, ref):
         return git_baton.merged_reason(sha, ref)
     return None
