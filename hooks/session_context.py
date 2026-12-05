@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import git_baton  # noqa: E402
+import seen_ids  # noqa: E402
 
 REQUEST_TIMEOUT = 3.0
 GIT_TIMEOUT = 2.0
@@ -183,7 +184,9 @@ def run(stdin_text: str, env: dict, call: Optional[Api] = None) -> str:
     pack = call(url, token, "/api/v1/context-pack", {"scope": scope, "k": PACK_K, "include_global": False})
     scope = pack.get("scope") or scope
     pack = retire_clean_batons(cwd, pack, lambda mid, reason: call(url, token, "/api/v1/forget", {"id": mid, "reason": reason}))
-    return render(scope, pack, git_baton.this_host())
+    text = render(scope, pack, git_baton.this_host())
+    seen_ids.add(payload.get("session_id"), seen_ids.ids_in(text))  # so prompt recall does not repeat them
+    return text
 
 
 def main() -> int:

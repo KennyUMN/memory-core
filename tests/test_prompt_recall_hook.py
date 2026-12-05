@@ -48,7 +48,7 @@ def test_is_confident_gates_on_rerank_score_not_similarity():
 
 
 def test_run_injects_confident_facts_as_data(tmp_path, monkeypatch):
-    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
     calls = []
     text = hook.run(stdin(git_repo(tmp_path)), ENV, fake_call([RELEVANT, NOISE], calls))
     assert calls == [{"query": PROMPT, "scope": SCOPE, "k": hook.RECALL_K}]
@@ -57,12 +57,12 @@ def test_run_injects_confident_facts_as_data(tmp_path, monkeypatch):
 
 
 def test_run_is_silent_when_nothing_is_confident(tmp_path, monkeypatch):
-    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
     assert hook.run(stdin(git_repo(tmp_path)), ENV, fake_call([NOISE])) == ""
 
 
 def test_run_does_not_repeat_facts_within_a_session(tmp_path, monkeypatch):
-    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
     repo = git_repo(tmp_path)
     assert "#1" in hook.run(stdin(repo), ENV, fake_call([RELEVANT]))
     assert hook.run(stdin(repo), ENV, fake_call([RELEVANT])) == ""
@@ -70,7 +70,7 @@ def test_run_does_not_repeat_facts_within_a_session(tmp_path, monkeypatch):
 
 
 def test_run_skips_short_prompts_slash_commands_and_missing_config(tmp_path, monkeypatch):
-    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
     repo = git_repo(tmp_path)
     calls = []
     payload = "<task-notification>\n<task-id>b0151pu90</task-id>\n<status>completed</status>"
@@ -82,7 +82,7 @@ def test_run_skips_short_prompts_slash_commands_and_missing_config(tmp_path, mon
 
 
 def test_unsafe_session_id_disables_the_seen_cache(tmp_path, monkeypatch):
-    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
     repo = git_repo(tmp_path)
     for _ in range(2):
         assert "#1" in hook.run(stdin(repo, session_id="../../etc/x"), ENV, fake_call([RELEVANT]))
@@ -90,14 +90,14 @@ def test_unsafe_session_id_disables_the_seen_cache(tmp_path, monkeypatch):
 
 
 def test_query_is_clipped(tmp_path, monkeypatch):
-    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
     calls = []
     hook.run(stdin(git_repo(tmp_path), prompt="x" * 5000), ENV, fake_call([], calls))
     assert len(calls[0]["query"]) == hook.MAX_QUERY_CHARS
 
 
 def test_main_exits_zero_and_prints_nothing_when_server_is_unreachable(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
     monkeypatch.setenv("MEMORY_CORE_URL", "http://127.0.0.1:9")
     monkeypatch.setenv("MEMORY_CORE_TOKEN", "t")
     monkeypatch.setattr(sys, "stdin", io.StringIO(stdin(git_repo(tmp_path))))
@@ -106,7 +106,7 @@ def test_main_exits_zero_and_prints_nothing_when_server_is_unreachable(tmp_path,
 
 
 def test_main_emits_user_prompt_submit_context(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
     monkeypatch.setattr(hook, "recall", fake_call([RELEVANT]))
     monkeypatch.setenv("MEMORY_CORE_URL", ENV["MEMORY_CORE_URL"])
     monkeypatch.setenv("MEMORY_CORE_TOKEN", "t")
@@ -167,7 +167,7 @@ def test_is_resume_matches_short_continue_prompts_only():
 
 
 def test_resume_prompt_injects_open_handoffs_and_newest_memories_once(tmp_path, monkeypatch):
-    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
     browse = FakeBrowse([HANDOFF, RECENT])
     text = hook.run(stdin(git_repo(tmp_path), prompt="lanjut"), ENV, no_recall, browse)
     assert text.index(hook.DATA_NOTICE) < text.index("Open handoffs") < text.index("#30 [handoff] Deploy")
@@ -177,12 +177,37 @@ def test_resume_prompt_injects_open_handoffs_and_newest_memories_once(tmp_path, 
 
 
 def test_resume_prompt_is_silent_when_the_repo_holds_nothing(tmp_path, monkeypatch):
-    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
     assert hook.run(stdin(git_repo(tmp_path), prompt="lanjut"), ENV, no_recall, FakeBrowse([])) == ""
 
 
 def test_short_prompts_that_are_not_resumes_still_skip_the_server(tmp_path, monkeypatch):
-    monkeypatch.setattr(hook, "SEEN_DIR", tmp_path / "seen")
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
     def unreachable(*args):
         raise AssertionError("no request expected")
     assert hook.run(stdin(git_repo(tmp_path), prompt="fix the bug"), ENV, unreachable, unreachable) == ""
+
+def load_session_context():
+    spec = importlib.util.spec_from_file_location("session_context", HOOK_PATH.parent / "session_context.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_resume_prompt_long_enough_to_search_also_recalls(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
+    calls = []
+    prompt = "where did we leave off on the deploy"
+    text = hook.run(stdin(git_repo(tmp_path), prompt=prompt), ENV, fake_call([RELEVANT], calls), FakeBrowse([HANDOFF]))
+    assert calls and calls[0]["query"] == prompt
+    assert "#30 [handoff]" in text and "#1 [global] Homeserver" in text
+
+
+def test_resume_block_skips_what_the_startup_brief_already_showed(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
+    repo = git_repo(tmp_path)
+    pack = {"scope": SCOPE, "open_handoffs": [HANDOFF], "memories": []}
+    start_stdin = json.dumps({"session_id": "s1", "cwd": str(repo), "hook_event_name": "SessionStart"})
+    assert "#30" in load_session_context().run(start_stdin, ENV, lambda url, token, path, body: pack)
+    text = hook.run(stdin(repo, prompt="lanjut"), ENV, no_recall, FakeBrowse([HANDOFF, RECENT]))
+    assert "#30" not in text and "#29 [fact]" in text

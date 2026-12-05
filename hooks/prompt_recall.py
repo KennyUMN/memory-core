@@ -17,13 +17,13 @@ import json
 import os
 import re
 import sys
-import tempfile
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import seen_ids  # noqa: E402
 from session_context import CLIP_HINT, DATA_NOTICE, _clip, any_clipped, project_scope  # noqa: E402
 
 REQUEST_TIMEOUT = 3.0
@@ -35,8 +35,6 @@ MIN_RERANK_SCORE = 0.5
 MIN_SIMILARITY = 0.5
 SOURCE_HEADER = "X-Memory-Source"
 SOURCE_VALUE = "hook"
-SEEN_DIR = Path(tempfile.gettempdir()) / "memory-core-prompt-recall"
-SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 RESUME_RE = re.compile(
     r"(lanjut(kan)?|terus(in|kan)?|gas|continue|resume|keep going|carry on|go on"
     r"|where (were we|did we leave off)|what was i doing)( \w+){0,3}[\s.!?]*", re.IGNORECASE)
@@ -99,29 +97,6 @@ def render(scope: str, facts: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _seen_path(session_id: Any) -> Optional[Path]:
-    sid = str(session_id or "")
-    return SEEN_DIR / f"{sid}.json" if SESSION_ID_RE.match(sid) else None
-
-
-def load_seen(session_id: Any) -> Set[int]:
-    path = _seen_path(session_id)
-    if not path or not path.exists():
-        return set()
-    try:
-        return {int(i) for i in json.loads(path.read_text())}
-    except (OSError, ValueError, TypeError):
-        return set()
-
-
-def save_seen(session_id: Any, ids: Set[int]) -> None:
-    path = _seen_path(session_id)
-    if not path:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(sorted(ids)))
-
-
 def resume_items(url: str, token: str, scope: str, get: Fetch,
                  seen: Set[int]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Open handoffs and the newest other memories in scope, both newest first, minus ones already shown."""
@@ -149,29 +124,34 @@ def render_resume(scope: str, handoffs: List[Dict[str, Any]], recent: List[Dict[
 
 
 def run(stdin_text: str, env: dict, call: Optional[Recall] = None, get: Optional[Fetch] = None) -> str:
-    """The context to inject for this prompt, or "" when nothing stored clearly fits it."""
+    """The context to inject for this prompt, or "" when nothing stored clearly fits it.
+
+    A resume prompt long enough to search ("where did we leave off on the deploy") gets both the
+    resume block and the facts its words recall."""
     url, token = env.get("MEMORY_CORE_URL"), env.get("MEMORY_CORE_TOKEN")
     payload = json.loads(stdin_text or "{}")
     prompt, cwd = str(payload.get("prompt") or ""), payload.get("cwd")
-    resume = is_resume(prompt)
-    if not (url and token and cwd and (resume or worth_recalling(prompt))):
+    resume, searchable = is_resume(prompt), worth_recalling(prompt)
+    if not (url and token and cwd and (resume or searchable)):
         return ""
     scope = project_scope(str(cwd))
     if not scope:
         return ""
     session_id = payload.get("session_id")
-    seen = load_seen(session_id)
+    seen = seen_ids.load(session_id)
+    blocks, shown = [], []
     if resume:
         handoffs, recent = resume_items(url, token, scope, get if get is not None else fetch, seen)
-        shown, text = handoffs + recent, render_resume(scope, handoffs, recent)
-    else:
+        shown += handoffs + recent
+        blocks.append(render_resume(scope, handoffs, recent))
+    if searchable:
         reply = (call if call is not None else recall)(
             url, token, {"query": prompt.strip()[:MAX_QUERY_CHARS], "scope": scope, "k": RECALL_K})
-        shown = pick(reply.get("results") or [], seen)
-        text = render(reply.get("scope") or scope, shown)
-    if shown:
-        save_seen(session_id, seen | {m["id"] for m in shown})
-    return text
+        facts = pick(reply.get("results") or [], seen | {m["id"] for m in shown})
+        shown += facts
+        blocks.append(render(reply.get("scope") or scope, facts))
+    seen_ids.add(session_id, (m["id"] for m in shown))
+    return "\n".join(b for b in blocks if b)
 
 
 def main() -> int:
