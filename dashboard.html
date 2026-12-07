@@ -1094,7 +1094,7 @@ const LOADERS = {
   async ledger() {
     const [u, st, ev, health, ch] = await Promise.all([api(`/api/v1/usage?days=${S.days}`), api("/api/v1/stats"), api(`/api/v1/events?limit=${TOPO.EVENTS}`), embedderHealth(), api("/api/v1/changes?days=7")]);
     const corpus = await corpusFresh(st);
-    return (first) => { renderLedger(u, st, ev, first); renderChanges(ch); renderAttention(st, u, corpus, health); renderBoostNote(health); renderTopo(corpus, ev.items || [], st); };
+    return (first) => { renderLedger(u, st, ev, first); renderChanges(ch); renderAttention(st, u, corpus, health); renderBoostNote(health, u); renderTopo(corpus, ev.items || [], st); };
   },
   async stacks() {
     const corpus = await corpusFresh();
@@ -1205,16 +1205,19 @@ async function embedderHealth() {
   } catch { return null; }
 }
 
-function renderBoostNote(health) {
+function renderBoostNote(health, u) {
   const cache = (health && health.acted_cache) || {};
   const scopes = cache.boosted_scopes || [];
   const rates = cache.boosted_rates || {};
+  const br = (u && u.boost_rerank) || {};
   const note = $("boostNote");
   if (!scopes.length) { note.hidden = true; note.textContent = ""; return; }
   const label = scopes.map((s) => rates[s] != null ? `${s} ${Math.round(rates[s] * 100)}%` : s).join(", ");
   note.hidden = false;
-  note.textContent = `boosted: ${label}`;
+  const ov = br.promoted ? ` · reranker overwrote ${fmtN(br.overwritten || 0)}/${fmtN(br.promoted)}` : "";
+  note.textContent = `boosted: ${label}${ov}`;
   let tip = "Scopes whose facts rank higher: 20+ attributed injections at 60%+ acted on (30-day window).";
+  if (br.promoted) tip += ` Cross-encoder overwrote ${fmtN(br.overwritten || 0)} of ${fmtN(br.promoted)} top-k boost promotions across ${fmtN(br.recalls || 0)} recalls.`;
   const miss = cache.nearest_miss || {};
   const parts = [];
   if (miss.injections && miss.injections.scope) parts.push(`${miss.injections.scope} (${miss.injections.detail})`);

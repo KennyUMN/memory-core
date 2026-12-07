@@ -9,7 +9,7 @@ import logging
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from database import BULK_KINDS, MemoryDatabase, canonical_scope, recall_excluded_kinds, redact_secrets
 
@@ -92,6 +92,23 @@ def _scrub(v):
     return v
 
 
+def summarize_boost_rerank(
+    promoted_base_rank: Dict[int, int],
+    boosted_candidates: List[Dict[str, Any]],
+    final_results: List[Dict[str, Any]],
+    k: int,
+) -> Optional[Dict[str, int]]:
+    """Measure how many top-k boost promotions survived the cross-encoder vs were overwritten."""
+    if not promoted_base_rank:
+        return None
+    top_promoted = [r["id"] for r in boosted_candidates[:k] if r["id"] in promoted_base_rank]
+    if not top_promoted:
+        return None
+    final_pos = {r["id"]: idx for idx, r in enumerate(final_results)}
+    survived = sum(1 for mid in top_promoted if mid in final_pos and final_pos[mid] < promoted_base_rank[mid])
+    return {"promoted": len(top_promoted), "survived": survived, "overwritten": len(top_promoted) - survived}
+
+
 class LoggedDatabase(MemoryDatabase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -150,6 +167,10 @@ class LoggedDatabase(MemoryDatabase):
         The acted boost still applies, so the candidate pool matches the order agents would
         have gotten without a reranker; log_recall then records the rows actually returned."""
         return self.apply_acted_boost(super().recall(query, query_embedding, **filters))
+
+    def recall_candidates_with_promotions(self, query, query_embedding, **filters) -> Tuple[List[Dict[str, Any]], Dict[int, int]]:
+        """Boosted candidate pool plus {id: pre_boost_rank} for rows promoted by apply_acted_boost."""
+        return self.apply_acted_boost_with_promotions(super().recall(query, query_embedding, **filters))
 
     def acted_scope_rates(self, days: int = 30) -> Dict[str, float]:
         """Per-scope acted rate (acted-on / injected) from used events carrying injected_ids.
@@ -262,24 +283,37 @@ class LoggedDatabase(MemoryDatabase):
             "newest_used_at": newest,
         }
 
-    def apply_acted_boost(self, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Nudge facts from scopes with a proven acted rate, then re-sort by rrf_score.
-
-        The bonus (0.004, under the 0.005 verified bonus) only breaks near-ties between
-        equally relevant facts; it never outranks a clearly better match."""
+    def apply_acted_boost_with_promotions(self, results: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[int, int]]:
+        """Apply the acted-rate boost and return (boosted_rows, {id: pre_boost_rank}) for promoted rows."""
         rates = self.acted_scope_rates()
         if not rates:
-            return results
+            return results, {}
+        base_pos = {r["id"]: idx for idx, r in enumerate(results)}
         boosted = []
         for r in results:
             rate = rates.get(r.get("scope") or "-")
             bonus = ACTED_BOOST if rate is not None and rate >= ACTED_BOOST_MIN_RATE else 0.0
             boosted.append({**r, "rrf_score": round(r.get("rrf_score", 0.0) + bonus, 6)})
-        return sorted(boosted, key=lambda x: x["rrf_score"], reverse=True)
+        boosted.sort(key=lambda x: x["rrf_score"], reverse=True)
+        promoted = {r["id"]: base_pos[r["id"]] for idx, r in enumerate(boosted) if idx < base_pos[r["id"]]}
+        return boosted, promoted
+
+    def apply_acted_boost(self, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Nudge facts from scopes with a proven acted rate, then re-sort by rrf_score.
+
+        The bonus (0.004, under the 0.005 verified bonus) only breaks near-ties between
+        equally relevant facts; it never outranks a clearly better match."""
+        boosted, _ = self.apply_acted_boost_with_promotions(results)
+        return boosted
 
     def log_recall(self, results, *, query, query_embedding, k, scope=None, kinds=None, exclude_kinds=None,
-                   latency_ms=0.0, **_filters) -> None:
+                   latency_ms=0.0, boost_rerank: Optional[Dict[str, int]] = None, **_filters) -> None:
         """Record one recall with the rows the caller actually received."""
+        detail: Dict[str, Any] = {}
+        if query_embedding is None:
+            detail["degraded"] = "bm25_only"
+        if boost_rerank:
+            detail["boost_rerank"] = boost_rerank
         self._log(
             "search_docs" if kinds == ["doc_chunk"] else "recall",
             scope=scope, query=query, k=k, ids=[r["id"] for r in results],
@@ -287,7 +321,7 @@ class LoggedDatabase(MemoryDatabase):
             served_chars=sum(len(r["content"]) for r in results),
             baseline_chars=self._baseline_chars(scope, kinds, exclude_kinds),
             latency_ms=latency_ms,
-            detail={"degraded": "bm25_only"} if query_embedding is None else None,
+            detail=detail or None,
         )
 
     def active_projects(self, days: int = ACTIVE_WINDOW_DAYS, limit: int = ACTIVE_PROJECTS_LIMIT) -> List[str]:
@@ -488,6 +522,19 @@ class LoggedDatabase(MemoryDatabase):
                         bucket["injected"] += 1
                         if mid in acted_ids:
                             bucket["used"] += 1
+            br = conn.execute(
+                """SELECT COUNT(*) recalls,
+                          COALESCE(SUM(json_extract(detail, '$.boost_rerank.promoted')), 0) promoted,
+                          COALESCE(SUM(json_extract(detail, '$.boost_rerank.survived')), 0) survived,
+                          COALESCE(SUM(json_extract(detail, '$.boost_rerank.overwritten')), 0) overwritten
+                   FROM events
+                   WHERE type IN ('recall', 'search_docs') AND ts >= ?
+                     AND json_extract(detail, '$.boost_rerank') IS NOT NULL""",
+                (acted_since,)).fetchone()
+            boost_rerank = {
+                "recalls": br["recalls"], "promoted": br["promoted"],
+                "survived": br["survived"], "overwritten": br["overwritten"],
+            }
             lat = sorted(r[0] for r in conn.execute(
                 "SELECT latency_ms FROM events WHERE type IN ('recall', 'search_docs') AND ts >= ?", (since,)))
             p95 = lat[min(len(lat) - 1, int(len(lat) * 0.95))] if lat else 0
@@ -533,7 +580,7 @@ class LoggedDatabase(MemoryDatabase):
             "used": use["used"], "injected": use["injected"],
             "acted_by_scope": acted_by_scope, "acted_by_kind": acted_by_kind,
             "acted_by_channel": acted_by_channel, "acted_by_rank": acted_by_rank, "acted_days": acted_days,
-            "acted_boosted_scopes": boosted_scopes,
+            "acted_boosted_scopes": boosted_scopes, "boost_rerank": boost_rerank,
             "served_tokens": row["served"] // CHARS_PER_TOKEN,
             "baseline_tokens": row["baseline"] // CHARS_PER_TOKEN,
             "saved_tokens": row["saved"] // CHARS_PER_TOKEN,

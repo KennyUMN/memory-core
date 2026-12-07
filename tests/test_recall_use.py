@@ -13,7 +13,8 @@ import session_end  # noqa: E402
 from session_context import DATA_NOTICE  # noqa: E402
 
 import server  # noqa: E402
-from usage import LoggedDatabase  # noqa: E402
+from reranker import RerankError  # noqa: E402
+from usage import LoggedDatabase, summarize_boost_rerank  # noqa: E402
 
 AUTH = {"Authorization": "Bearer replace-with-a-long-random-token-for-claude-code"}
 
@@ -436,3 +437,64 @@ async def test_used_exposures_without_injected_ids_still_populate_attribution(db
     assert stats["acted_by_scope"] == {"project:x": {"injected": 1, "used": 1}}
     assert stats["acted_by_channel"] == {"prompt_recall": {"injected": 1, "used": 1}}
     assert stats["acted_by_rank"] == {"rank 1": {"injected": 1, "used": 1}}
+
+
+def test_summarize_boost_rerank_counts_survived_and_overwritten_top_k_promotions():
+    boosted = [{"id": 2}, {"id": 1}, {"id": 3}, {"id": 4}]
+    # id 2 promoted from rank 1 -> 0 (in top-2); id 4 promoted from rank 3 -> 2 (outside top-2)
+    assert summarize_boost_rerank({4: 3}, boosted, [{"id": 1}, {"id": 2}], k=2) is None
+    assert summarize_boost_rerank({2: 1}, boosted, [{"id": 2}, {"id": 1}], k=2) == {
+        "promoted": 1, "survived": 1, "overwritten": 0,
+    }
+    assert summarize_boost_rerank({2: 1}, boosted, [{"id": 1}, {"id": 2}], k=2) == {
+        "promoted": 1, "survived": 0, "overwritten": 1,
+    }
+    assert summarize_boost_rerank({2: 1}, boosted, [{"id": 1}, {"id": 3}], k=2) == {
+        "promoted": 1, "survived": 0, "overwritten": 1,
+    }
+
+
+@pytest.mark.asyncio
+async def test_recall_ranked_logs_boost_overwrite_and_aggregates_in_usage_stats(db, monkeypatch):
+    # Prove project:x so apply_acted_boost nudges its row past global in candidate order.
+    for _ in range(20):
+        db.log_use([1], injected=1, injected_ids=[1])
+    emb = [1.0] + [0.0] * 1023
+    glob_id = db.remember(["deploy checklist alpha"], [emb], scope="global")["saved_ids"][0]
+    proj_id = db.remember(["deploy checklist beta"], [emb], scope="project:x")["saved_ids"][0]
+    base_rows = [
+        {"id": glob_id, "scope": "global", "content": "deploy checklist alpha", "similarity": 0.9, "rrf_score": 0.012},
+        {"id": proj_id, "scope": "project:x", "content": "deploy checklist beta", "similarity": 0.9, "rrf_score": 0.010},
+    ]
+    monkeypatch.setattr(LoggedDatabase, "recall_candidates_with_promotions",
+                        lambda self, *a, **kw: self.apply_acted_boost_with_promotions(base_rows))
+    monkeypatch.setattr(server.reranker, "api_key", "test-key")
+
+    # 1. Cross-encoder overwrites the boost (puts global back on top, proj back to rank 1).
+    async def overwrite_rerank(_query, _docs):
+        return [(1, 0.95), (0, 0.40)]
+    monkeypatch.setattr(server.reranker, "rerank", overwrite_rerank)
+    res1 = await server.recall_ranked("deploy", emb, k=2, scope=None)
+    assert [r["id"] for r in res1] == [glob_id, proj_id]
+
+    # 2. Cross-encoder agrees with the boost (keeps proj on top), also while degraded to BM25.
+    async def keep_rerank(_query, _docs):
+        return [(0, 0.95), (1, 0.40)]
+    monkeypatch.setattr(server.reranker, "rerank", keep_rerank)
+    res2 = await server.recall_ranked("deploy", None, k=2, scope=None)
+    assert [r["id"] for r in res2] == [proj_id, glob_id]
+
+    # 3. Reranker error falls back to RRF without logging a false overwrite/survival.
+    async def failing_rerank(_query, _docs):
+        raise RerankError("down")
+    monkeypatch.setattr(server.reranker, "rerank", failing_rerank)
+    await server.recall_ranked("deploy", emb, k=2, scope=None)
+
+    stats = db.usage_stats(days=1)
+    assert stats["boost_rerank"] == {"recalls": 2, "promoted": 2, "survived": 1, "overwritten": 1}
+    with db._get_conn() as conn:
+        details = [json.loads(r[0]) if r[0] else None for r in conn.execute(
+            "SELECT detail FROM events WHERE type = 'recall' ORDER BY id")]
+    assert details[0] == {"boost_rerank": {"promoted": 1, "survived": 0, "overwritten": 1}}
+    assert details[1] == {"degraded": "bm25_only", "boost_rerank": {"promoted": 1, "survived": 1, "overwritten": 0}}
+    assert details[2] == {}

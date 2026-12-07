@@ -18,7 +18,7 @@ from config import HOST, PORT, TOKENS
 from embedder import EmbedderClient, EmbeddingError, CircuitOpenError, is_input_rejected
 from reranker import RerankerClient, RerankError, RERANK_CANDIDATES
 from database import BULK_KINDS, redact_secrets, SupersedeError
-from usage import CHANGES_DAYS, LoggedDatabase, current_agent, current_source
+from usage import CHANGES_DAYS, LoggedDatabase, current_agent, current_source, summarize_boost_rerank
 import os
 import skills
 
@@ -78,16 +78,25 @@ async def recall_ranked(query: str, q_emb: Optional[List[float]], k: int, **filt
     if not reranker.enabled:
         return await asyncio.to_thread(db.recall, query=query, query_embedding=q_emb, k=k, **filters)
     start = time.perf_counter()
-    candidates = await asyncio.to_thread(db.recall_candidates, query=query, query_embedding=q_emb,
-                                         k=max(k, RERANK_CANDIDATES), **filters)
+    with_promotions = getattr(db, "recall_candidates_with_promotions", None)
+    if with_promotions:
+        candidates, promoted = await asyncio.to_thread(
+            with_promotions, query=query, query_embedding=q_emb, k=max(k, RERANK_CANDIDATES), **filters)
+    else:
+        candidates = await asyncio.to_thread(db.recall_candidates, query=query, query_embedding=q_emb,
+                                             k=max(k, RERANK_CANDIDATES), **filters)
+        promoted = {}
+    boost_rerank = None
     try:
         ranked = await reranker.rerank(query, [c["content"] for c in candidates])
         results = [{**candidates[i], "rerank_score": round(score, 4)} for i, score in ranked[:k]]
+        boost_rerank = summarize_boost_rerank(promoted, candidates, results, k)
     except RerankError as exc:
         log.warning("rerank unavailable, keeping RRF order: %s", exc)
         results = candidates[:k]
     await asyncio.to_thread(db.log_recall, results, query=query, query_embedding=q_emb, k=k,
-                            latency_ms=(time.perf_counter() - start) * 1000, **filters)
+                            latency_ms=(time.perf_counter() - start) * 1000,
+                            boost_rerank=boost_rerank, **filters)
     return results
 
 
