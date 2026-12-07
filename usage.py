@@ -28,6 +28,12 @@ PROJECT_PREFIX = "project:"
 CHANGES_DAYS = 7
 MAX_CHANGES = 200
 DEGRADED_GAP = timedelta(minutes=15)
+# Guarded acted-rate boost (see acted_scope_rates): inert until a scope has real evidence.
+ACTED_BOOST_MIN_INJECTED = 20
+ACTED_BOOST_MIN_RATE = 0.6
+ACTED_BOOST = 0.004
+ACTED_RATES_CACHE_SECONDS = 60
+ACTED_RATES_CACHE_MAX_WINDOWS = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -133,13 +139,143 @@ class LoggedDatabase(MemoryDatabase):
         results = super().recall(query, query_embedding, scope=scope, kinds=kinds, k=k,
                                  include_superseded=include_superseded, exclude_kinds=exclude_kinds,
                                  include_global=include_global)
+        results = self.apply_acted_boost(results)
         self.log_recall(results, query=query, query_embedding=query_embedding, k=k, scope=scope, kinds=kinds,
                         exclude_kinds=exclude_kinds, latency_ms=(time.perf_counter() - start) * 1000)
         return results
 
     def recall_candidates(self, query, query_embedding, **filters):
-        """Recall without an event, for callers that reorder the rows and log what they return."""
-        return super().recall(query, query_embedding, **filters)
+        """Recall without an event, for callers that reorder the rows and log what they return.
+
+        The acted boost still applies, so the candidate pool matches the order agents would
+        have gotten without a reranker; log_recall then records the rows actually returned."""
+        return self.apply_acted_boost(super().recall(query, query_embedding, **filters))
+
+    def acted_scope_rates(self, days: int = 30) -> Dict[str, float]:
+        """Per-scope acted rate (acted-on / injected) from used events carrying injected_ids.
+
+        Only newer clients send injected_ids, so rates rest on attributed injections alone.
+        A scope appears only once it clears ACTED_BOOST_MIN_INJECTED, so early on the map is
+        empty and ranking is unchanged — the guard the Dec 3 rejection asked for.
+
+        Cached in-process per window for ACTED_RATES_CACHE_SECONDS, keyed on the newest used
+        event: a new report invalidates that window at once, and a quiet stretch costs one
+        indexed MAX() per recall. Windows hold independent entries, and the bound is enforced
+        only when a window is stored — the per-recall boost path pays no sweep."""
+        caches = getattr(self, "_acted_rates_caches", None)
+        if caches is None:
+            caches = self._acted_rates_caches = {}
+        cache = caches.get(days)
+        now_mono = time.monotonic()
+        if cache and now_mono - cache[1] < ACTED_RATES_CACHE_SECONDS:
+            # Freshness probe without the MAX() scan: any used event newer than the cached
+            # snapshot means new evidence; timestamps are ISO strings, so a string compare
+            # on the newest row is exact and uses idx_events_ts.
+            with self._get_conn() as conn:
+                newer = conn.execute(
+                    "SELECT 1 FROM events WHERE type = 'used' AND ts > ? "
+                    "AND json_extract(detail, '$.injected_ids') IS NOT NULL LIMIT 1",
+                    (cache[0],)).fetchone() if cache[0] else None
+            if not newer:
+                return dict(cache[3])
+        with self._get_conn() as conn:
+            newest = conn.execute(
+                "SELECT MAX(ts) FROM events WHERE type = 'used' "
+                "AND json_extract(detail, '$.injected_ids') IS NOT NULL").fetchone()[0]
+            since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+            counts: Dict[str, List[int]] = {}
+            rows = conn.execute(
+                """SELECT result_ids, json_extract(detail, '$.injected_ids') injected_ids FROM events
+                   WHERE type = 'used' AND ts >= ? AND json_extract(detail, '$.injected_ids') IS NOT NULL""",
+                (since,)).fetchall()
+            labels: Dict[int, str] = {}
+            for r in rows:
+                injected_ids = json.loads(r["injected_ids"] or "[]")
+                acted_ids = set(json.loads(r["result_ids"] or "[]"))
+                mentioned = sorted(set(injected_ids))
+                missing = [mid for mid in mentioned if mid not in labels]
+                if missing:
+                    marks = ",".join("?" * len(missing))
+                    for mid, scope_name in conn.execute(
+                            f"SELECT id, scope FROM memories WHERE id IN ({marks})", missing):
+                        labels[mid] = scope_name or "-"
+                    for mid in missing:
+                        labels.setdefault(mid, "-")
+                for mid in mentioned:
+                    bucket = counts.setdefault(labels[mid], [0, 0])
+                    bucket[1] += 1
+                    if mid in acted_ids:
+                        bucket[0] += 1
+        rates = {scope: used / injected for scope, (used, injected) in counts.items()
+                 if injected >= ACTED_BOOST_MIN_INJECTED}
+        # Per window: (newest used ts, monotonic compute time, wall-clock compute time, rates, counts)
+        caches[days] = (newest, time.monotonic(), datetime.now(timezone.utc).isoformat(),
+                        dict(rates), dict(counts))
+        # Bound here, at store time only: drop expired non-30 windows, then trim the rest by
+        # least-recently stored. The 30-day entry health depends on is never a victim.
+        now_mono = time.monotonic()
+        for w in [w for w, e in caches.items()
+                  if w != 30 and w != days and now_mono - e[1] >= ACTED_RATES_CACHE_SECONDS]:
+            caches.pop(w, None)
+        if len(caches) > ACTED_RATES_CACHE_MAX_WINDOWS:
+            victims = sorted((w for w in caches if w != 30 and w != days), key=lambda w: caches[w][1])
+            for w in victims[:len(caches) - ACTED_RATES_CACHE_MAX_WINDOWS]:
+                caches.pop(w, None)
+        return rates
+
+    def acted_cache_status(self) -> Dict[str, Any]:
+        """Cache liveness for /health: what the boost keys on, and which scopes are boosted.
+
+        Reports the last computed 30-day entry without forcing a fresh scan; a cold health
+        poll must stay cheap. Both nearest misses ride along for the dashboard tooltip —
+        the scope closest on the injection guard and the scope closest on the rate guard —
+        because the two gaps are different currencies and neither should silently win."""
+        cache = getattr(self, "_acted_rates_caches", {}).get(30)
+        if not cache:
+            return {"boosted_scopes": [], "boosted_rates": {}, "nearest_miss": None,
+                    "rates_cached_at": None, "newest_used_at": None}
+        rates = cache[3]
+        newest, _, computed_at, _, counts = cache if cache else (None, 0, None, {}, {})
+        boosted = {s: round(rate, 3) for s, rate in rates.items() if rate >= ACTED_BOOST_MIN_RATE}
+        by_injections = None
+        by_rate = None
+        for scope, (used, injected) in counts.items():
+            if scope in boosted or injected == 0:
+                continue
+            if injected < ACTED_BOOST_MIN_INJECTED:
+                if by_injections is None or injected > by_injections[1]:
+                    by_injections = (scope, injected, f"{injected}/{ACTED_BOOST_MIN_INJECTED} injections")
+            else:
+                rate = used / injected
+                if rate < ACTED_BOOST_MIN_RATE and (by_rate is None or rate > by_rate[1]):
+                    by_rate = (scope, rate, f"{round(rate, 3)} acted rate")
+        nearest = {}
+        if by_injections:
+            nearest["injections"] = {"scope": by_injections[0], "detail": by_injections[2]}
+        if by_rate:
+            nearest["rate"] = {"scope": by_rate[0], "detail": by_rate[2]}
+        return {
+            "boosted_scopes": sorted(boosted),
+            "boosted_rates": boosted,
+            "nearest_miss": nearest or None,
+            "rates_cached_at": computed_at,
+            "newest_used_at": newest,
+        }
+
+    def apply_acted_boost(self, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Nudge facts from scopes with a proven acted rate, then re-sort by rrf_score.
+
+        The bonus (0.004, under the 0.005 verified bonus) only breaks near-ties between
+        equally relevant facts; it never outranks a clearly better match."""
+        rates = self.acted_scope_rates()
+        if not rates:
+            return results
+        boosted = []
+        for r in results:
+            rate = rates.get(r.get("scope") or "-")
+            bonus = ACTED_BOOST if rate is not None and rate >= ACTED_BOOST_MIN_RATE else 0.0
+            boosted.append({**r, "rrf_score": round(r.get("rrf_score", 0.0) + bonus, 6)})
+        return sorted(boosted, key=lambda x: x["rrf_score"], reverse=True)
 
     def log_recall(self, results, *, query, query_embedding, k, scope=None, kinds=None, exclude_kinds=None,
                    latency_ms=0.0, **_filters) -> None:
@@ -178,14 +314,26 @@ class LoggedDatabase(MemoryDatabase):
         active = self.active_projects()
         return {**profile, "active_projects": ", ".join(active)} if active else profile
 
-    def log_use(self, ids: List[int], *, injected: int, session_id: str = "") -> List[int]:
-        """Record which injected memories a session acted on; ids that no longer exist are dropped."""
-        if not ids:
-            return []
-        marks = ",".join("?" * len(ids))
+    def log_use(self, ids: List[int], *, injected: int, session_id: str = "", injected_ids: Optional[List[int]] = None) -> List[int]:
+        """Record which injected memories a session acted on; ids that no longer exist are dropped.
+
+        injected_ids, when the client sends them, attribute the injection denominator to
+        scope and kind; older clients send only the count and breakdowns stay empty."""
+        known: List[int] = []
+        known_injected: List[int] = []
         with self._get_conn() as conn:
-            known = [r[0] for r in conn.execute(f"SELECT id FROM memories WHERE id IN ({marks}) ORDER BY id", ids)]
-        self._log("used", ids=known, detail={"injected": injected, "session_id": session_id})
+            for position, batch in enumerate((ids, injected_ids or [])):
+                if not batch:
+                    continue
+                marks = ",".join("?" * len(batch))
+                rows = [r[0] for r in conn.execute(f"SELECT id FROM memories WHERE id IN ({marks}) ORDER BY id", batch)]
+                if position == 0:
+                    known = rows
+                else:
+                    known_injected = rows
+        if known or known_injected:
+            self._log("used", ids=known, detail={"injected": injected, "session_id": session_id,
+                                                  "injected_ids": known_injected})
         return known
 
     def log_context_pack(self, *, scope=None, k=None, ids=(), served_chars=0, latency_ms=0.0,
@@ -265,6 +413,41 @@ class LoggedDatabase(MemoryDatabase):
             use = conn.execute(
                 """SELECT COALESCE(SUM(n_results), 0) used, COALESCE(SUM(json_extract(detail, '$.injected')), 0) injected
                    FROM events WHERE type = 'used' AND ts >= ?""", (since,)).fetchone()
+            # Breakdown needs injected ids, which only newer clients send; labels come from the
+            # memories table, so retired facts still attribute to their original scope and kind.
+            # The window floors at 30 days: the used signal is young, and a 7-day view must not
+            # read empty while it matures.
+            acted_days = max(days, 30)
+            acted_since = (datetime.now(timezone.utc) - timedelta(days=acted_days)).isoformat()
+            acted_by_scope: Dict[str, Dict[str, int]] = {}
+            acted_by_kind: Dict[str, Dict[str, int]] = {}
+            breakdown_labels: Dict[int, Any] = {}
+            for r in conn.execute(
+                    """SELECT result_ids, json_extract(detail, '$.injected_ids') injected_ids FROM events
+                       WHERE type = 'used' AND ts >= ? AND json_extract(detail, '$.injected_ids') IS NOT NULL""",
+                    (acted_since,)):
+                acted_ids = set(json.loads(r["result_ids"] or "[]"))
+                injected_ids = json.loads(r["injected_ids"] or "[]")
+                mentioned = sorted(set(injected_ids) | acted_ids)
+                if not mentioned:
+                    continue
+                missing = [mid for mid in mentioned if mid not in breakdown_labels]
+                if missing:
+                    marks = ",".join("?" * len(missing))
+                    for label_row in conn.execute(
+                            f"SELECT id, scope, kind FROM memories WHERE id IN ({marks})", missing):
+                        breakdown_labels[label_row[0]] = (label_row[1], label_row[2])
+                seen_here: set = set()
+                for mid in injected_ids:
+                    if mid in seen_here or mid not in breakdown_labels:
+                        continue
+                    seen_here.add(mid)
+                    scope_name, kind_name = breakdown_labels[mid]
+                    for groups, name in ((acted_by_scope, scope_name), (acted_by_kind, kind_name)):
+                        bucket = groups.setdefault(name or "-", {"injected": 0, "used": 0})
+                        bucket["injected"] += 1
+                        if mid in acted_ids:
+                            bucket["used"] += 1
             lat = sorted(r[0] for r in conn.execute(
                 "SELECT latency_ms FROM events WHERE type IN ('recall', 'search_docs') AND ts >= ?", (since,)))
             p95 = lat[min(len(lat) - 1, int(len(lat) * 0.95))] if lat else 0
@@ -301,10 +484,15 @@ class LoggedDatabase(MemoryDatabase):
                      AND (top_score IS NULL OR top_score < ?) AND ts >= ?
                    ORDER BY id DESC LIMIT 10""", (CONFIDENT_SIM, since))]
 
+        boosted_scopes = sorted(
+            scope for scope, rate in self.acted_scope_rates(acted_days).items()
+            if rate >= ACTED_BOOST_MIN_RATE)
         return {
             "days": days, "confident_sim": CONFIDENT_SIM, "chars_per_token": CHARS_PER_TOKEN,
             "recalls": row["n"], "confident": row["confident"], "degraded": row["degraded"],
             "used": use["used"], "injected": use["injected"],
+            "acted_by_scope": acted_by_scope, "acted_by_kind": acted_by_kind, "acted_days": acted_days,
+            "acted_boosted_scopes": boosted_scopes,
             "served_tokens": row["served"] // CHARS_PER_TOKEN,
             "baseline_tokens": row["baseline"] // CHARS_PER_TOKEN,
             "saved_tokens": row["saved"] // CHARS_PER_TOKEN,

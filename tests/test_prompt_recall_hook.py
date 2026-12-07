@@ -3,6 +3,7 @@ import io
 import json
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HOOK_PATH = Path(__file__).resolve().parent.parent / "hooks" / "prompt_recall.py"
@@ -17,6 +18,10 @@ RELEVANT = {"id": 1, "scope": "global", "content": "Homeserver Tailscale IP is 1
             "similarity": 0.52, "rerank_score": 0.93}
 NOISE = {"id": 2, "scope": SCOPE, "content": "next-up run 3 proposed five ideas.",
          "similarity": 0.44, "rerank_score": 0.001}
+
+
+def days_ago(n):
+    return (datetime.now(timezone.utc) - timedelta(days=n)).isoformat()
 
 
 def git_repo(tmp_path):
@@ -45,6 +50,25 @@ def test_is_confident_gates_on_rerank_score_not_similarity():
     assert hook.is_confident({"similarity": 0.6})
     assert not hook.is_confident({"similarity": 0.44})
     assert not hook.is_confident({})
+
+
+def test_stale_facts_clear_a_higher_gate_and_render_badged():
+    stale_marginal = {**RELEVANT, "id": 3, "rerank_score": 0.6, "valid_from": days_ago(45)}
+    stale_strong = {**RELEVANT, "id": 4, "rerank_score": 0.8, "valid_from": days_ago(45)}
+    stale_verified = {**RELEVANT, "id": 5, "rerank_score": 0.6,
+                      "valid_from": days_ago(90), "verified_at": days_ago(2)}
+    assert not hook.is_confident(stale_marginal)
+    assert hook.is_confident(stale_strong) and hook.is_confident(stale_verified)
+    assert not hook.is_confident({**stale_marginal, "rerank_score": None, "similarity": 0.6})
+    assert hook.is_confident({**stale_marginal, "rerank_score": None, "similarity": 0.7})
+    text = hook.render(SCOPE, [stale_strong])
+    assert "#4 [global] [unchecked 45d] Homeserver Tailscale IP" in text
+
+
+def test_run_holds_marginal_stale_facts_out_of_injection(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
+    stale_marginal = {**RELEVANT, "id": 3, "rerank_score": 0.6, "valid_from": days_ago(45)}
+    assert hook.run(stdin(git_repo(tmp_path)), ENV, fake_call([stale_marginal])) == ""
 
 
 def test_run_injects_confident_facts_as_data(tmp_path, monkeypatch):
@@ -211,3 +235,64 @@ def test_resume_block_skips_what_the_startup_brief_already_showed(tmp_path, monk
     assert "#30" in load_session_context().run(start_stdin, ENV, lambda url, token, path, body: pack)
     text = hook.run(stdin(repo, prompt="lanjut"), ENV, no_recall, FakeBrowse([HANDOFF, RECENT]))
     assert "#30" not in text and "#29 [fact]" in text
+
+
+def test_antigravity_pre_invocation_recalls_once_per_user_input(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
+    repo = git_repo(tmp_path)
+    calls = []
+    monkeypatch.setattr(hook, "recall", fake_call([RELEVANT], calls))
+    monkeypatch.setenv("MEMORY_CORE_URL", ENV["MEMORY_CORE_URL"])
+    monkeypatch.setenv("MEMORY_CORE_TOKEN", "t")
+    payload = json.dumps({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-123",
+        "workspacePaths": [str(repo)],
+        "lastUserInput": PROMPT,
+        "invocationNum": 1,
+    })
+    monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
+    assert hook.main() == 0
+    out = json.loads(capsys.readouterr().out)
+    assert "#1 [global] Homeserver Tailscale IP" in out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert len(calls) == 1
+
+    # Second PreInvocation in same turn with same lastUserInput skips HTTP recall and returns {}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
+    assert hook.main() == 0
+    assert json.loads(capsys.readouterr().out) == {}
+    assert len(calls) == 1
+
+    # A short intervening turn updates the prompt marker so a later repeat of an earlier resume prompt runs again
+    short_turn = json.dumps({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-123",
+        "workspacePaths": [str(repo)],
+        "lastUserInput": "run tests",
+    })
+    assert hook.run(short_turn, ENV, fake_call([], calls)) == ""
+    resume_turn = json.dumps({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-123",
+        "workspacePaths": [str(repo)],
+        "lastUserInput": "lanjut",
+    })
+    assert "#30 [handoff]" in hook.run(resume_turn, ENV, no_recall, FakeBrowse([HANDOFF]))
+    assert hook.run(short_turn, ENV, fake_call([], calls)) == ""
+    fresh = {"id": 31, "kind": "handoff", "scope": SCOPE, "content": "New handoff after short turn."}
+    assert "#31 [handoff]" in hook.run(resume_turn, ENV, no_recall, FakeBrowse([HANDOFF, fresh]))
+
+
+def test_antigravity_pre_invocation_fails_open_with_empty_json(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
+    monkeypatch.setenv("MEMORY_CORE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("MEMORY_CORE_TOKEN", "t")
+    payload = json.dumps({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-fail",
+        "workspacePaths": [str(git_repo(tmp_path))],
+        "lastUserInput": PROMPT,
+    })
+    monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
+    assert hook.main() == 0
+    assert json.loads(capsys.readouterr().out) == {}

@@ -714,6 +714,13 @@ def test_open_handoffs_repo_first_recent_and_context_pack_hits(tmp_path):
     assert with_global[0]["scope"] == "project:app"
     assert repo_fact in {r["id"] for r in with_global}
 
+    # Pack memories must carry verified_at so hooks can badge unchecked facts.
+    by_id = {r["id"]: r for r in db.recent("project:app", include_global=False, limit=5)}
+    assert by_id[repo_fact]["verified_at"] is None
+    assert db.verify(repo_fact)
+    by_id = {r["id"]: r for r in db.recent("project:app", include_global=False, limit=5)}
+    assert by_id[repo_fact]["verified_at"] is not None
+
     # Logging a query-less context_pack credits hits and clears never_recalled without skewing confident rate.
     db.log_context_pack(scope="project:app", k=5, ids=[handoff_id, repo_fact], served_chars=60, latency_ms=3.2)
     hits = db.hit_map()

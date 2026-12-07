@@ -534,6 +534,7 @@ class UsedRequest(BaseModel):
     ids: Annotated[List[Annotated[int, Field(gt=0)]], Field(max_length=MAX_USED_IDS)]
     injected: Annotated[int, Field(ge=0, le=10_000)]
     session_id: Annotated[str, StringConstraints(max_length=128)] = ""
+    injected_ids: Annotated[List[Annotated[int, Field(gt=0)]], Field(max_length=2 * MAX_USED_IDS)] = []
 
 class VerifyRequest(BaseModel):
     id: int
@@ -605,8 +606,10 @@ async def verify_token(authorization: Optional[str] = Header(None),
 def health():
     """Liveness plus search quality: "degraded" means recall is running on keywords alone."""
     embedding = embedder.status()
+    cache_status = getattr(db, "acted_cache_status", None)
     return {"status": "ok" if embedding["ok"] else "degraded", "service": "memory-core",
-            "embedder": embedding, "pending_embeddings": db.pending_embeddings()}
+            "embedder": embedding, "pending_embeddings": db.pending_embeddings(),
+            "acted_cache": cache_status() if cache_status else {"boosted_scopes": []}}
 
 @app.get("/api/v1/profile")
 def get_profile_api(agent: str = Depends(verify_token)):
@@ -697,7 +700,8 @@ def restore_api(req: RestoreRequest, agent: str = Depends(verify_token)):
 @app.post("/api/v1/used")
 def used_api(req: UsedRequest, agent: str = Depends(verify_token)):
     """Record the memories a session acted on after they were injected into its context."""
-    return {"logged": db.log_use(sorted(set(req.ids)), injected=req.injected, session_id=req.session_id)}
+    return {"logged": db.log_use(sorted(set(req.ids)), injected=req.injected, session_id=req.session_id,
+                                 injected_ids=sorted(set(req.injected_ids)))}
 
 
 @app.post("/api/v1/forget")

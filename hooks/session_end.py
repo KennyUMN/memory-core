@@ -76,15 +76,23 @@ def report_use(stdin_text: str, env: dict, post: Optional[Post] = None) -> str:
     post = post or api
     url, token = env.get("MEMORY_CORE_URL"), env.get("MEMORY_CORE_TOKEN")
     payload = json.loads(stdin_text or "{}")
-    path = payload.get("transcript_path")
+    path = payload.get("transcript_path") or payload.get("transcriptPath")
     if not (url and token and path and Path(path).is_file()):
         return ""
     with open(path, encoding="utf-8", errors="replace") as fh:
         used, injected = recall_use.used_ids(fh)
     if not injected:
         return ""
+    sid = payload.get("session_id") or payload.get("conversationId") or ""
+    cap = 2 * MAX_USED_IDS
+    if len(injected) > cap:  # stride-sample: the lowest ids alone would bias attribution to old facts
+        step = len(injected) / cap
+        sampled = sorted(injected[int(i * step)] for i in range(cap))
+    else:
+        sampled = injected
     post(url, token, "/api/v1/used", {"ids": used[:MAX_USED_IDS], "injected": len(injected),
-                                      "session_id": str(payload.get("session_id") or "")[:SESSION_ID_CHARS]})
+                                      "session_id": str(sid)[:SESSION_ID_CHARS],
+                                      "injected_ids": sampled})
     return f"used {len(used)} of {len(injected)}"
 
 
