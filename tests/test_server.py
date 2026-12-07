@@ -116,6 +116,31 @@ class FakeDatabase:
         })
         return [{"id": 1, "content": "recalled fact", "rrf_score": 0.8}]
 
+    def recall_candidates(self, query, query_embedding, scope="global", kinds=None, k=8,
+                          include_superseded=False, exclude_kinds=None, include_global=True):
+        """Candidate pool for the reranked path; records the call like recall() does."""
+        self.recall_calls.append({
+            "query": query,
+            "query_embedding": query_embedding,
+            "scope": scope,
+            "kinds": kinds,
+            "k": k,
+            "exclude_kinds": exclude_kinds,
+            "current_agent": current_agent.get(),
+            "current_source": current_source.get(),
+        })
+        return [{"id": 1, "content": "recalled fact", "rrf_score": 0.8}]
+
+    def log_recall(self, results, **kwargs):
+        self.logged_recall = {"results": results, **kwargs}
+
+    def acted_cache_status(self) -> Dict[str, Any]:
+        return {"boosted_scopes": ["project:x"], "boosted_rates": {"project:x": 0.77},
+                "nearest_miss": {"injections": {"scope": "project:y", "detail": "18/20 injections"},
+                                 "rate": {"scope": "project:z", "detail": "0.58 acted rate"}},
+                "rates_cached_at": "2026-12-07T00:00:00+00:00",
+                "newest_used_at": "2026-12-07T00:00:00+00:00"}
+
     def search_docs(
         self,
         query_embedding: Optional[List[float]],
@@ -158,6 +183,8 @@ class FakeDatabase:
 def fake_db(monkeypatch):
     db = FakeDatabase()
     monkeypatch.setattr(server, "db", db)
+    # Tests must not depend on a developer's OPENROUTER_API_KEY: reranked-path tests opt in.
+    monkeypatch.setattr(server.reranker, "api_key", "")
     return db
 
 
@@ -425,6 +452,7 @@ async def test_context_pack_query_excludes_bulk_kinds(tmp_path, monkeypatch):
     for i in range(5):
         real.remember([f"skill: deploy helper {i} docker homeserver"], [None], kind="skill", scope="skills-archive")
     monkeypatch.setattr(server, "db", real)
+    monkeypatch.setattr(server.reranker, "api_key", "")
 
     async def no_embedding(query):
         return None
@@ -544,6 +572,7 @@ async def test_health_reports_degraded_search_while_queries_cannot_be_embedded(f
     assert body["status"] == "degraded"
     assert body["embedder"]["last_error"] == "ReadTimeout: "
     assert body["pending_embeddings"] == 2
+    assert body["acted_cache"]["boosted_scopes"] == ["project:x"]
 
     monkeypatch.setattr(server.embedder, "_query_failing", False)
     monkeypatch.setattr(server.embedder, "_circuit_open_until", 0.0)

@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import urllib.error
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HOOK_PATH = Path(__file__).resolve().parent.parent / "hooks" / "session_context.py"
@@ -51,6 +52,22 @@ def test_render_surfaces_open_handoffs_and_repo_memories_only():
 def test_render_mentions_look_alike_scopes():
     hint = {"message": "...", "similar_scopes": [{"scope": "project:demo-app", "active": 9}]}
     assert "project:demo-app" in hook.render(SCOPE, pack(scope_hint=hint))
+
+
+def test_render_badges_memories_unchecked_for_30_days():
+    old = (datetime.now(timezone.utc) - timedelta(days=47)).isoformat()
+    fresh = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()
+    memories = [
+        {"id": 21, "scope": SCOPE, "content": "Old deploy fact.", "valid_from": old},
+        {"id": 22, "scope": SCOPE, "content": "Fresh deploy fact.", "valid_from": fresh},
+        {"id": 23, "scope": SCOPE, "content": "Verified recently.", "valid_from": old, "verified_at": fresh},
+        {"id": 24, "scope": SCOPE, "content": "No stamps at all."},
+    ]
+    text = hook.render(SCOPE, pack(memories=memories))
+    assert "#21 [unchecked 47d] Old deploy fact." in text
+    assert "[unchecked" not in text.split("#22")[1].split("\n")[0]
+    assert "#23 Verified recently." in text
+    assert "#24 No stamps at all." in text
 
 
 def test_render_is_silent_when_nothing_needs_action():
@@ -146,3 +163,15 @@ def test_main_prints_additional_context_and_always_exits_zero(tmp_path, monkeypa
     assert hook.main() == 0
     captured = capsys.readouterr()
     assert captured.out == "" and "memory-core context skipped" in captured.err
+
+
+def test_clipped_facts_carry_a_token_cost_and_a_fetch_hint():
+    long = {"id": 7, "scope": SCOPE, "content": "y" * 400}
+    text = hook.render(SCOPE, pack(memories=[long]))
+    assert "[~100 tok]" in text
+    assert hook.CLIP_HINT in text
+
+
+def test_short_facts_get_no_marker_or_hint():
+    text = hook.render(SCOPE, pack(to_verify=STALE))
+    assert "tok]" not in text and hook.CLIP_HINT not in text

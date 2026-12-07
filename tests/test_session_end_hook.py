@@ -292,3 +292,39 @@ def test_session_end_tags_the_commit_only_when_no_files_are_uncommitted(tmp_path
 def test_merged_retire_reason_counts_as_closed_on_the_dashboard():
     import database
     assert database.baton_outcome("2026-12-03", baton.merged_reason("d3596cb", "origin/main")) == "closed"
+
+
+def own_dirty_baton(repo, sha, branch="feat/x", mid=7):
+    tags = baton.baton_tags({**baton.git_state(str(repo)), "branch": branch})
+    content = (f"A session on laptop ended on branch {branch} at {sha} with 2 uncommitted file(s) (b.py, c.py). "
+               "Check this work before starting something new.")
+    return {"id": mid, "scope": "project:demo", "content": content, "tags": tags}
+
+
+def test_session_start_retires_this_checkouts_dirty_baton_once_its_branch_landed(tmp_path):
+    repo = pushed_repo(tmp_path)
+    sha = feature_commit_merged(repo)
+    forgot = []
+    pack = start.retire_clean_batons(str(repo), baton_pack(own_dirty_baton(repo, sha), NOTE),
+                                     lambda i, r: forgot.append((i, r)))
+    assert forgot == [(7, f"commit {sha} is merged into origin/main")] and pack["open_handoffs"] == [NOTE]
+
+
+def test_dirty_baton_from_another_branch_stays_while_its_files_could_still_be_around(tmp_path):
+    repo = pushed_repo(tmp_path)
+    sha = feature_commit_merged(repo)
+    keep = [own_dirty_baton(repo, sha), {**own_dirty_baton(repo, sha, mid=8), "tags": OTHER_CHECKOUT}]
+    (repo / "a.py").write_text("x = 2\n")
+    assert start.retire_clean_batons(str(repo), baton_pack(*keep), lambda i, r: None)["open_handoffs"] == keep
+    git("stash", "-q", cwd=repo)
+    assert start.retire_clean_batons(str(repo), baton_pack(keep[0]), lambda i, r: None)["open_handoffs"] == [keep[0]]
+
+
+def test_dirty_baton_stays_while_its_branch_has_commits_main_lacks(tmp_path):
+    repo = pushed_repo(tmp_path)
+    sha = feature_commit_merged(repo)
+    git("checkout", "-q", "feat/x", cwd=repo)
+    git("commit", "-q", "--allow-empty", "-m", "the files the baton listed", cwd=repo)
+    git("checkout", "-q", "main", cwd=repo)
+    keep = [own_dirty_baton(repo, sha)]
+    assert start.retire_clean_batons(str(repo), baton_pack(*keep), lambda i, r: None)["open_handoffs"] == keep

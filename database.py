@@ -802,7 +802,7 @@ class MemoryDatabase:
             order_sql, order_params = "valid_from DESC, id DESC", []
         with self._get_conn() as conn:
             rows = conn.execute(
-                f"SELECT id, kind, scope, content, created_by, valid_from FROM memories "
+                f"SELECT id, kind, scope, content, created_by, valid_from, verified_at FROM memories "
                 f"WHERE valid_to IS NULL AND {kind_sql} AND {clause} ORDER BY {order_sql} LIMIT ?",
                 [*kind_params, *params, *order_params, limit],
             ).fetchall()
@@ -899,6 +899,19 @@ class MemoryDatabase:
                 "tags": json.loads(m["tags"] or "[]"),
                 "source": json.loads(m["source"] or "{}")
             }
+
+    def get_many(self, ids: Sequence[int]) -> Dict[str, Any]:
+        """Full rows for the given ids in request order, retired ones included, plus ids not found."""
+        wanted = list(dict.fromkeys(ids))
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT id, kind, scope, content, source, tags, created_by, valid_from, valid_to, verified_at, "
+                f"retired_reason FROM memories WHERE id IN ({','.join('?' * len(wanted))})", wanted
+            ).fetchall() if wanted else []
+        found = {r["id"]: {**dict(r), "tags": json.loads(r["tags"] or "[]"),
+                           "source": json.loads(r["source"] or "{}")} for r in rows}
+        return {"memories": [found[i] for i in wanted if i in found],
+                "missing": [i for i in wanted if i not in found]}
 
     def stats(self, days: int = 30) -> Dict[str, Any]:
         with self._get_conn() as conn:

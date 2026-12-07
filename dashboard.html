@@ -139,6 +139,7 @@ input::placeholder { color: var(--ink-3); }
 .sync[data-state="busy"] i { background: var(--ochre); animation: pulse 800ms var(--ease-in-out) infinite alternate; }
 .sync[data-state="err"] i { background: var(--stamp); }
 .sync[data-state="err"] { color: var(--stamp); }
+.boost-note { font: var(--t-xs)/1 var(--font-mono); color: var(--ink-3); }
 .tools { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 .tools label { display: inline-flex; align-items: center; gap: 6px; font: var(--t-xs) var(--font-mono); color: var(--ink-3); }
 
@@ -653,6 +654,7 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
   <header class="mast">
     <p class="wm" aria-label="memory-core">memory<b>·</b>core</p>
     <span class="sync" id="sync" data-state="idle"><i aria-hidden="true"></i><span id="syncText">not synced</span></span>
+    <span class="boost-note" id="boostNote" hidden></span>
     <div class="tools">
       <label id="rangeWrap">Range
         <select id="days">
@@ -721,6 +723,14 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
           <div class="slot" id="agents"></div>
           <p class="sub-h">Where recalls land</p>
           <div class="slot" id="scopes"></div>
+          <p class="sub-h" id="actedScopeTitle">Acted on, by scope</p>
+          <div class="slot" id="actedScopes"></div>
+          <p class="sub-h" id="actedKindTitle">Acted on, by kind</p>
+          <div class="slot" id="actedKinds"></div>
+          <p class="sub-h" id="actedChannelTitle">Acted on, by channel</p>
+          <div class="slot" id="actedChannels"></div>
+          <p class="sub-h" id="actedRankTitle">Acted on, by rank</p>
+          <div class="slot" id="actedRanks"></div>
           <p class="sub-h" title="closed: the branch became clean and pushed; replaced: a newer baton took over; dismissed: retired by hand">Git batons</p>
           <div class="slot" id="batons"></div>
           <p class="sub-h">Look-alike scopes</p>
@@ -1084,7 +1094,7 @@ const LOADERS = {
   async ledger() {
     const [u, st, ev, health, ch] = await Promise.all([api(`/api/v1/usage?days=${S.days}`), api("/api/v1/stats"), api(`/api/v1/events?limit=${TOPO.EVENTS}`), embedderHealth(), api("/api/v1/changes?days=7")]);
     const corpus = await corpusFresh(st);
-    return (first) => { renderLedger(u, st, ev, first); renderChanges(ch); renderAttention(st, u, corpus, health); renderTopo(corpus, ev.items || [], st); };
+    return (first) => { renderLedger(u, st, ev, first); renderChanges(ch); renderAttention(st, u, corpus, health); renderBoostNote(health, u); renderTopo(corpus, ev.items || [], st); };
   },
   async stacks() {
     const corpus = await corpusFresh();
@@ -1173,6 +1183,15 @@ function renderLedger(u, st, ev, first) {
   renderBalance(u);
   barList($("agents"), u.by_agent, "No agent activity in this range.");
   barList($("scopes"), foldScopes(u.by_scope, st.by_scope), "No recalls in this range.");
+  const actedDays = u.acted_days || u.days;
+  $("actedScopeTitle").textContent = `Acted on, by scope · last ${actedDays} days`;
+  $("actedKindTitle").textContent = `Acted on, by kind · last ${actedDays} days`;
+  $("actedChannelTitle").textContent = `Acted on, by channel · last ${actedDays} days`;
+  $("actedRankTitle").textContent = `Acted on, by rank · last ${actedDays} days`;
+  actedList($("actedScopes"), u.acted_by_scope, u.acted_boosted_scopes);
+  actedList($("actedKinds"), u.acted_by_kind);
+  actedList($("actedChannels"), u.acted_by_channel, null, "No session reports with channel detail yet.");
+  actedList($("actedRanks"), u.acted_by_rank, null, "No session reports with rank detail yet.");
   renderBatons(st.batons || {});
   renderMerges(st.scope_merges || []);
   renderLatest((ev.items || []).slice(0, LATEST_N));
@@ -1184,6 +1203,28 @@ async function embedderHealth() {
     const r = await fetch("/health", { cache: "no-store" });
     return r.ok ? await r.json() : null;
   } catch { return null; }
+}
+
+function renderBoostNote(health, u) {
+  const cache = (health && health.acted_cache) || {};
+  const scopes = cache.boosted_scopes || [];
+  const rates = cache.boosted_rates || {};
+  const br = (u && u.boost_rerank) || {};
+  const note = $("boostNote");
+  if (!scopes.length) { note.hidden = true; note.textContent = ""; return; }
+  const label = scopes.map((s) => rates[s] != null ? `${s} ${Math.round(rates[s] * 100)}%` : s).join(", ");
+  note.hidden = false;
+  const ov = br.promoted ? ` · reranker overwrote ${fmtN(br.overwritten || 0)}/${fmtN(br.promoted)}` : "";
+  note.textContent = `boosted: ${label}${ov}`;
+  let tip = "Scopes whose facts rank higher: 20+ attributed injections at 60%+ acted on (30-day window).";
+  if (br.promoted) tip += ` Cross-encoder overwrote ${fmtN(br.overwritten || 0)} of ${fmtN(br.promoted)} top-k boost promotions across ${fmtN(br.recalls || 0)} recalls.`;
+  const miss = cache.nearest_miss || {};
+  const parts = [];
+  if (miss.injections && miss.injections.scope) parts.push(`${miss.injections.scope} (${miss.injections.detail})`);
+  if (miss.rate && miss.rate.scope) parts.push(`${miss.rate.scope} (${miss.rate.detail})`);
+  if (!parts.length && miss.scope) parts.push(`${miss.scope} (${miss.detail})`);
+  if (parts.length) tip += ` Nearest to qualifying: ${parts.join("; ")}.`;
+  note.title = tip;
 }
 // Recalls that ran on keywords alone score 0 because the embedder was down, not because memory has a gap.
 function gapCount(u) { return Math.max(0, (u.recalls || 0) - (u.confident || 0) - (u.degraded || 0)); }
@@ -1287,6 +1328,25 @@ function renderBalance(u) {
     row("served", "recall served", ratio, u.served_tokens),
     h("p", { class: "fine" }, `An estimate. The baseline pastes every active memory in scope into each recall; tokens ≈ characters ÷ ${u.chars_per_token}. Recall served ${Math.round(ratio * 100)}% of that. A small core saves little; the gap widens as it grows.`),
   );
+}
+
+function actedList(box, byScope, boostedScopes, emptyText) {
+  const boosted = new Set(boostedScopes || []);
+  const rows = Object.entries(byScope || {})
+    .map(([k, v]) => [k, v.used || 0, v.injected || 0])
+    .filter(([, , inj]) => inj > 0)
+    .sort((a, b) => Number(boosted.has(b[0])) - Number(boosted.has(a[0]))
+      || (b[1] / b[2]) - (a[1] / a[2]) || b[2] - a[2])
+    .slice(0, 5);
+  if (!rows.length) { box.replaceChildren(emptyP(emptyText || "No session reports with scope detail in this range.")); return; }
+  const max = Math.max(1, ...rows.map(([, , inj]) => inj));
+  box.replaceChildren(h("ul", { class: "bars" }, rows.map(([k, usedN, inj]) => {
+    const f = h("span", { class: "fill" });
+    f.style.setProperty("--w", inj / max);
+    const mark = boosted.has(k) ? " boosted" : "";
+    return h("li", null, h("span", { class: "k", title: k }, k), h("span", { class: "track" }, f),
+      h("span", { class: "n" }, `${fmtN(usedN)}/${fmtN(inj)}${mark}`));
+  })));
 }
 
 function barList(box, counts, emptyText) {

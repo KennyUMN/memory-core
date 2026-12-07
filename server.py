@@ -1,5 +1,5 @@
 import asyncio
-from typing import Annotated, List, Optional, Dict, Any, Tuple
+from typing import Annotated, List, Literal, Optional, Dict, Any, Tuple
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header, HTTPException, Request, Depends, status
 from fastapi.responses import JSONResponse, HTMLResponse, Response, FileResponse
@@ -18,7 +18,7 @@ from config import HOST, PORT, TOKENS
 from embedder import EmbedderClient, EmbeddingError, CircuitOpenError, is_input_rejected
 from reranker import RerankerClient, RerankError, RERANK_CANDIDATES
 from database import BULK_KINDS, redact_secrets, SupersedeError
-from usage import CHANGES_DAYS, LoggedDatabase, current_agent, current_source
+from usage import CHANGES_DAYS, LoggedDatabase, current_agent, current_source, summarize_boost_rerank
 import os
 import skills
 
@@ -31,6 +31,7 @@ PACK_TO_VERIFY = 3
 BACKFILL_INTERVAL = 60.0
 BACKFILL_BATCH_SIZE = 32
 DEFAULT_DELTA_LIMIT, MAX_DELTA_LIMIT = 50, 500
+MAX_GET_IDS = 50
 MAX_CHANGES_DAYS = 90
 CONFLICT_HINT = (
     "Similar active memories exist in this scope; if your new fact replaces or "
@@ -77,16 +78,25 @@ async def recall_ranked(query: str, q_emb: Optional[List[float]], k: int, **filt
     if not reranker.enabled:
         return await asyncio.to_thread(db.recall, query=query, query_embedding=q_emb, k=k, **filters)
     start = time.perf_counter()
-    candidates = await asyncio.to_thread(db.recall_candidates, query=query, query_embedding=q_emb,
-                                         k=max(k, RERANK_CANDIDATES), **filters)
+    with_promotions = getattr(db, "recall_candidates_with_promotions", None)
+    if with_promotions:
+        candidates, promoted = await asyncio.to_thread(
+            with_promotions, query=query, query_embedding=q_emb, k=max(k, RERANK_CANDIDATES), **filters)
+    else:
+        candidates = await asyncio.to_thread(db.recall_candidates, query=query, query_embedding=q_emb,
+                                             k=max(k, RERANK_CANDIDATES), **filters)
+        promoted = {}
+    boost_rerank = None
     try:
         ranked = await reranker.rerank(query, [c["content"] for c in candidates])
         results = [{**candidates[i], "rerank_score": round(score, 4)} for i, score in ranked[:k]]
+        boost_rerank = summarize_boost_rerank(promoted, candidates, results, k)
     except RerankError as exc:
         log.warning("rerank unavailable, keeping RRF order: %s", exc)
         results = candidates[:k]
     await asyncio.to_thread(db.log_recall, results, query=query, query_embedding=q_emb, k=k,
-                            latency_ms=(time.perf_counter() - start) * 1000, **filters)
+                            latency_ms=(time.perf_counter() - start) * 1000,
+                            boost_rerank=boost_rerank, **filters)
     return results
 
 
@@ -475,6 +485,18 @@ def memory_delta(since: str, scope: str = "all", limit: int = DEFAULT_DELTA_LIMI
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
 
+@mcp.tool()
+def memory_get(ids: List[int]) -> Dict[str, Any]:
+    """Full text of memories by id, e.g. the #ids in a startup brief whose lines end in [~N tok].
+    Retired memories come back with valid_to and retired_reason set; unknown ids are listed under missing.
+
+    Args:
+        ids: Memory ids to fetch (1 to 50)
+    """
+    if not 1 <= len(ids) <= MAX_GET_IDS:
+        raise ToolError(f"ids must hold 1 to {MAX_GET_IDS} memory ids")
+    return db.get_many(ids)
+
 
 # --- REST API & Pydantic Schemas ---
 
@@ -517,10 +539,18 @@ class RestoreRequest(BaseModel):
 
 MAX_USED_IDS = 100
 
+class InjectedExposure(BaseModel):
+    id: Annotated[int, Field(gt=0)]
+    channel: Literal["session_start", "prompt_recall", "resume", "unknown"]
+    rank: Annotated[int, Field(ge=1, le=1000)]
+
+
 class UsedRequest(BaseModel):
     ids: Annotated[List[Annotated[int, Field(gt=0)]], Field(max_length=MAX_USED_IDS)]
     injected: Annotated[int, Field(ge=0, le=10_000)]
     session_id: Annotated[str, StringConstraints(max_length=128)] = ""
+    injected_ids: Annotated[List[Annotated[int, Field(gt=0)]], Field(max_length=2 * MAX_USED_IDS)] = []
+    injected_exposures: Annotated[List[InjectedExposure], Field(max_length=2 * MAX_USED_IDS)] = []
 
 class VerifyRequest(BaseModel):
     id: int
@@ -592,8 +622,10 @@ async def verify_token(authorization: Optional[str] = Header(None),
 def health():
     """Liveness plus search quality: "degraded" means recall is running on keywords alone."""
     embedding = embedder.status()
+    cache_status = getattr(db, "acted_cache_status", None)
     return {"status": "ok" if embedding["ok"] else "degraded", "service": "memory-core",
-            "embedder": embedding, "pending_embeddings": db.pending_embeddings()}
+            "embedder": embedding, "pending_embeddings": db.pending_embeddings(),
+            "acted_cache": cache_status() if cache_status else {"boosted_scopes": []}}
 
 @app.get("/api/v1/profile")
 def get_profile_api(agent: str = Depends(verify_token)):
@@ -684,7 +716,9 @@ def restore_api(req: RestoreRequest, agent: str = Depends(verify_token)):
 @app.post("/api/v1/used")
 def used_api(req: UsedRequest, agent: str = Depends(verify_token)):
     """Record the memories a session acted on after they were injected into its context."""
-    return {"logged": db.log_use(sorted(set(req.ids)), injected=req.injected, session_id=req.session_id)}
+    return {"logged": db.log_use(sorted(set(req.ids)), injected=req.injected, session_id=req.session_id,
+                                 injected_ids=sorted(set(req.injected_ids)),
+                                 injected_exposures=[e.model_dump() for e in req.injected_exposures])}
 
 
 @app.post("/api/v1/forget")
