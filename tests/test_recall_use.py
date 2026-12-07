@@ -76,7 +76,11 @@ def test_report_use_posts_counts_for_the_transcript(tmp_path):
                                  post=lambda *a: calls.append(a) or {})
     assert out == "used 1 of 2"
     assert calls[0][2:] == ("/api/v1/used", {"ids": [4], "injected": 2, "session_id": "abc",
-                                              "injected_ids": [3, 4]})
+                                              "injected_ids": [3, 4],
+                                              "injected_exposures": [
+                                                  {"id": 3, "channel": "prompt_recall", "rank": 1},
+                                                  {"id": 4, "channel": "prompt_recall", "rank": 2},
+                                              ]})
 
 
 def test_report_use_stays_quiet_without_injections(tmp_path):
@@ -332,3 +336,103 @@ async def test_used_with_no_known_ids_still_logs_the_empty_injection_list(db):
     assert resp.status_code == 200 and resp.json() == {"logged": []}
     stats = db.usage_stats(days=1)
     assert stats["acted_by_scope"] == {"project:x": {"injected": 1, "used": 0}}
+
+
+def test_used_with_exposures_tags_channel_and_per_block_rank():
+    startup = (
+        f"memory-core (project:x):\n  {DATA_NOTICE}\n"
+        "- Open handoffs:\n  #10 handoff\n"
+        "- Active repo memories:\n  #20 active one\n"
+    )
+    combined_resume_and_recall = (
+        f"memory-core resume context (project:x):\n  {DATA_NOTICE}\n"
+        "  Open handoffs:\n  #30 [handoff] resume item\n"
+        f"memory-core recall for this prompt (project:x):\n  {DATA_NOTICE}\n"
+        "  #40 [project:x] recall top\n  #20 [project:x] duplicate keeps first exposure\n"
+    )
+    lines = transcript(
+        {"type": "attachment", "attachment": {"content": [startup]}},
+        {"type": "attachment", "attachment": {"content": [combined_resume_and_recall]}},
+        said("Used #10 and #40."),
+        saved(30),
+    )
+    used, injected, exposures = recall_use.used_with_exposures(lines)
+    assert used == [10, 40]
+    assert injected == [10, 20, 40]
+    assert exposures == [
+        {"id": 10, "channel": "session_start", "rank": 1},
+        {"id": 20, "channel": "session_start", "rank": 2},
+        {"id": 40, "channel": "prompt_recall", "rank": 1},
+    ]
+
+
+def test_report_use_keeps_exposures_aligned_with_stride_sampled_ids(tmp_path):
+    ids = list(range(1, 251))
+    path = tmp_path / "big.jsonl"
+    path.write_text("\n".join(transcript(injection(*ids), said("Used #1."))))
+    calls = []
+    session_end.report_use(json.dumps({"transcript_path": str(path), "session_id": "big"}),
+                           {"MEMORY_CORE_URL": "http://x", "MEMORY_CORE_TOKEN": "t"},
+                           post=lambda *a: calls.append(a) or {})
+    body = calls[0][3]
+    assert len(body["injected_ids"]) == 2 * session_end.MAX_USED_IDS
+    assert [e["id"] for e in body["injected_exposures"]] == body["injected_ids"]
+    assert body["injected_exposures"][0] == {"id": 1, "channel": "prompt_recall", "rank": 1}
+
+
+@pytest.mark.asyncio
+async def test_used_endpoint_attributes_channel_and_rank_buckets(db):
+    m2 = db.remember(["two"], [None], scope="project:x")["saved_ids"][0]
+    m3 = db.remember(["three"], [None], scope="project:x")["saved_ids"][0]
+    m4 = db.remember(["four"], [None], scope="project:x")["saved_ids"][0]
+    resp = await post_used({
+        "ids": [1, m3],
+        "injected": 4,
+        "session_id": "s1",
+        "injected_ids": [1, m2, m3, m4, 999],
+        "injected_exposures": [
+            {"id": 1, "channel": "session_start", "rank": 1},
+            {"id": m2, "channel": "session_start", "rank": 5},
+            {"id": m3, "channel": "prompt_recall", "rank": 2},
+            {"id": m4, "channel": "resume", "rank": 3},
+            {"id": 999, "channel": "resume", "rank": 1},
+        ],
+    })
+    assert resp.status_code == 200 and resp.json() == {"logged": [1, m3]}
+    stats = db.usage_stats(days=1)
+    assert stats["acted_by_channel"] == {
+        "session_start": {"injected": 2, "used": 1},
+        "prompt_recall": {"injected": 1, "used": 1},
+        "resume": {"injected": 1, "used": 0},
+    }
+    assert stats["acted_by_rank"] == {
+        "rank 1": {"injected": 1, "used": 1},
+        "rank 4+": {"injected": 1, "used": 0},
+        "rank 2": {"injected": 1, "used": 1},
+        "rank 3": {"injected": 1, "used": 0},
+    }
+
+
+@pytest.mark.asyncio
+async def test_used_endpoint_rejects_bad_exposure_payloads(db):
+    assert (await post_used({"ids": [], "injected": 1, "injected_exposures": [
+        {"id": 1, "channel": "bogus", "rank": 1},
+    ]})).status_code == 422
+    assert (await post_used({"ids": [], "injected": 1, "injected_exposures": [
+        {"id": 1, "channel": "resume", "rank": 0},
+    ]})).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_used_exposures_without_injected_ids_still_populate_attribution(db):
+    resp = await post_used({
+        "ids": [1],
+        "injected": 1,
+        "session_id": "s1",
+        "injected_exposures": [{"id": 1, "channel": "prompt_recall", "rank": 1}],
+    })
+    assert resp.status_code == 200
+    stats = db.usage_stats(days=1)
+    assert stats["acted_by_scope"] == {"project:x": {"injected": 1, "used": 1}}
+    assert stats["acted_by_channel"] == {"prompt_recall": {"injected": 1, "used": 1}}
+    assert stats["acted_by_rank"] == {"rank 1": {"injected": 1, "used": 1}}

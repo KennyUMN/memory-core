@@ -1,5 +1,5 @@
 import asyncio
-from typing import Annotated, List, Optional, Dict, Any, Tuple
+from typing import Annotated, List, Literal, Optional, Dict, Any, Tuple
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header, HTTPException, Request, Depends, status
 from fastapi.responses import JSONResponse, HTMLResponse, Response, FileResponse
@@ -530,11 +530,18 @@ class RestoreRequest(BaseModel):
 
 MAX_USED_IDS = 100
 
+class InjectedExposure(BaseModel):
+    id: Annotated[int, Field(gt=0)]
+    channel: Literal["session_start", "prompt_recall", "resume", "unknown"]
+    rank: Annotated[int, Field(ge=1, le=1000)]
+
+
 class UsedRequest(BaseModel):
     ids: Annotated[List[Annotated[int, Field(gt=0)]], Field(max_length=MAX_USED_IDS)]
     injected: Annotated[int, Field(ge=0, le=10_000)]
     session_id: Annotated[str, StringConstraints(max_length=128)] = ""
     injected_ids: Annotated[List[Annotated[int, Field(gt=0)]], Field(max_length=2 * MAX_USED_IDS)] = []
+    injected_exposures: Annotated[List[InjectedExposure], Field(max_length=2 * MAX_USED_IDS)] = []
 
 class VerifyRequest(BaseModel):
     id: int
@@ -701,7 +708,8 @@ def restore_api(req: RestoreRequest, agent: str = Depends(verify_token)):
 def used_api(req: UsedRequest, agent: str = Depends(verify_token)):
     """Record the memories a session acted on after they were injected into its context."""
     return {"logged": db.log_use(sorted(set(req.ids)), injected=req.injected, session_id=req.session_id,
-                                 injected_ids=sorted(set(req.injected_ids)))}
+                                 injected_ids=sorted(set(req.injected_ids)),
+                                 injected_exposures=[e.model_dump() for e in req.injected_exposures])}
 
 
 @app.post("/api/v1/forget")

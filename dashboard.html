@@ -727,6 +727,10 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
           <div class="slot" id="actedScopes"></div>
           <p class="sub-h" id="actedKindTitle">Acted on, by kind</p>
           <div class="slot" id="actedKinds"></div>
+          <p class="sub-h" id="actedChannelTitle">Acted on, by channel</p>
+          <div class="slot" id="actedChannels"></div>
+          <p class="sub-h" id="actedRankTitle">Acted on, by rank</p>
+          <div class="slot" id="actedRanks"></div>
           <p class="sub-h" title="closed: the branch became clean and pushed; replaced: a newer baton took over; dismissed: retired by hand">Git batons</p>
           <div class="slot" id="batons"></div>
           <p class="sub-h">Look-alike scopes</p>
@@ -1182,8 +1186,12 @@ function renderLedger(u, st, ev, first) {
   const actedDays = u.acted_days || u.days;
   $("actedScopeTitle").textContent = `Acted on, by scope · last ${actedDays} days`;
   $("actedKindTitle").textContent = `Acted on, by kind · last ${actedDays} days`;
+  $("actedChannelTitle").textContent = `Acted on, by channel · last ${actedDays} days`;
+  $("actedRankTitle").textContent = `Acted on, by rank · last ${actedDays} days`;
   actedList($("actedScopes"), u.acted_by_scope, u.acted_boosted_scopes);
   actedList($("actedKinds"), u.acted_by_kind);
+  actedList($("actedChannels"), u.acted_by_channel, null, "No session reports with channel detail yet.");
+  actedList($("actedRanks"), u.acted_by_rank, null, "No session reports with rank detail yet.");
   renderBatons(st.batons || {});
   renderMerges(st.scope_merges || []);
   renderLatest((ev.items || []).slice(0, LATEST_N));
@@ -1319,7 +1327,7 @@ function renderBalance(u) {
   );
 }
 
-function actedList(box, byScope, boostedScopes) {
+function actedList(box, byScope, boostedScopes, emptyText) {
   const boosted = new Set(boostedScopes || []);
   const rows = Object.entries(byScope || {})
     .map(([k, v]) => [k, v.used || 0, v.injected || 0])
@@ -1327,7 +1335,7 @@ function actedList(box, byScope, boostedScopes) {
     .sort((a, b) => Number(boosted.has(b[0])) - Number(boosted.has(a[0]))
       || (b[1] / b[2]) - (a[1] / a[2]) || b[2] - a[2])
     .slice(0, 5);
-  if (!rows.length) { box.replaceChildren(emptyP("No session reports with scope detail in this range.")); return; }
+  if (!rows.length) { box.replaceChildren(emptyP(emptyText || "No session reports with scope detail in this range.")); return; }
   const max = Math.max(1, ...rows.map(([, , inj]) => inj));
   box.replaceChildren(h("ul", { class: "bars" }, rows.map(([k, usedN, inj]) => {
     const f = h("span", { class: "fill" });

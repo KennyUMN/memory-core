@@ -80,7 +80,7 @@ def report_use(stdin_text: str, env: dict, post: Optional[Post] = None) -> str:
     if not (url and token and path and Path(path).is_file()):
         return ""
     with open(path, encoding="utf-8", errors="replace") as fh:
-        used, injected = recall_use.used_ids(fh)
+        used, injected, exposures = recall_use.used_with_exposures(fh)
     if not injected:
         return ""
     sid = payload.get("session_id") or payload.get("conversationId") or ""
@@ -90,9 +90,12 @@ def report_use(stdin_text: str, env: dict, post: Optional[Post] = None) -> str:
         sampled = sorted(injected[int(i * step)] for i in range(cap))
     else:
         sampled = injected
+    sampled_set = set(sampled)
+    sampled_exposures = [e for e in exposures if e["id"] in sampled_set]
     post(url, token, "/api/v1/used", {"ids": used[:MAX_USED_IDS], "injected": len(injected),
                                       "session_id": str(sid)[:SESSION_ID_CHARS],
-                                      "injected_ids": sampled})
+                                      "injected_ids": sampled,
+                                      "injected_exposures": sampled_exposures})
     return f"used {len(used)} of {len(injected)}"
 
 

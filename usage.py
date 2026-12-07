@@ -314,15 +314,27 @@ class LoggedDatabase(MemoryDatabase):
         active = self.active_projects()
         return {**profile, "active_projects": ", ".join(active)} if active else profile
 
-    def log_use(self, ids: List[int], *, injected: int, session_id: str = "", injected_ids: Optional[List[int]] = None) -> List[int]:
+    def log_use(self, ids: List[int], *, injected: int, session_id: str = "",
+                injected_ids: Optional[List[int]] = None,
+                injected_exposures: Optional[List[Dict[str, Any]]] = None) -> List[int]:
         """Record which injected memories a session acted on; ids that no longer exist are dropped.
 
-        injected_ids, when the client sends them, attribute the injection denominator to
-        scope and kind; older clients send only the count and breakdowns stay empty."""
+        injected_ids attribute the injection denominator to scope and kind; injected_exposures
+        carry per-id channel and 1-based rank so exposure and position bias can be separated."""
+        exposure_by_id: Dict[int, Dict[str, Any]] = {}
+        for item in injected_exposures or []:
+            mid = item.get("id")
+            if isinstance(mid, int) and not isinstance(mid, bool) and mid not in exposure_by_id:
+                exposure_by_id[mid] = {
+                    "id": mid,
+                    "channel": str(item.get("channel") or "unknown"),
+                    "rank": max(1, int(item.get("rank") or 1)),
+                }
+        all_injected = sorted(set(injected_ids or []) | set(exposure_by_id))
         known: List[int] = []
         known_injected: List[int] = []
         with self._get_conn() as conn:
-            for position, batch in enumerate((ids, injected_ids or [])):
+            for position, batch in enumerate((ids, all_injected)):
                 if not batch:
                     continue
                 marks = ",".join("?" * len(batch))
@@ -331,9 +343,12 @@ class LoggedDatabase(MemoryDatabase):
                     known = rows
                 else:
                     known_injected = rows
+        known_exposures = [exposure_by_id[mid] for mid in known_injected if mid in exposure_by_id]
         if known or known_injected:
-            self._log("used", ids=known, detail={"injected": injected, "session_id": session_id,
-                                                  "injected_ids": known_injected})
+            detail: Dict[str, Any] = {"injected": injected, "session_id": session_id, "injected_ids": known_injected}
+            if known_exposures:
+                detail["injected_exposures"] = known_exposures
+            self._log("used", ids=known, detail=detail)
         return known
 
     def log_context_pack(self, *, scope=None, k=None, ids=(), served_chars=0, latency_ms=0.0,
@@ -421,14 +436,23 @@ class LoggedDatabase(MemoryDatabase):
             acted_since = (datetime.now(timezone.utc) - timedelta(days=acted_days)).isoformat()
             acted_by_scope: Dict[str, Dict[str, int]] = {}
             acted_by_kind: Dict[str, Dict[str, int]] = {}
+            acted_by_channel: Dict[str, Dict[str, int]] = {}
+            acted_by_rank: Dict[str, Dict[str, int]] = {}
             breakdown_labels: Dict[int, Any] = {}
             for r in conn.execute(
-                    """SELECT result_ids, json_extract(detail, '$.injected_ids') injected_ids FROM events
-                       WHERE type = 'used' AND ts >= ? AND json_extract(detail, '$.injected_ids') IS NOT NULL""",
+                    """SELECT result_ids,
+                              json_extract(detail, '$.injected_ids') injected_ids,
+                              json_extract(detail, '$.injected_exposures') injected_exposures
+                       FROM events
+                       WHERE type = 'used' AND ts >= ?
+                         AND (json_extract(detail, '$.injected_ids') IS NOT NULL
+                              OR json_extract(detail, '$.injected_exposures') IS NOT NULL)""",
                     (acted_since,)):
                 acted_ids = set(json.loads(r["result_ids"] or "[]"))
                 injected_ids = json.loads(r["injected_ids"] or "[]")
-                mentioned = sorted(set(injected_ids) | acted_ids)
+                exposures = json.loads(r["injected_exposures"] or "[]")
+                exp_ids = [e["id"] for e in exposures if isinstance(e, dict) and isinstance(e.get("id"), int)]
+                mentioned = sorted(set(injected_ids) | set(exp_ids) | acted_ids)
                 if not mentioned:
                     continue
                 missing = [mid for mid in mentioned if mid not in breakdown_labels]
@@ -445,6 +469,22 @@ class LoggedDatabase(MemoryDatabase):
                     scope_name, kind_name = breakdown_labels[mid]
                     for groups, name in ((acted_by_scope, scope_name), (acted_by_kind, kind_name)):
                         bucket = groups.setdefault(name or "-", {"injected": 0, "used": 0})
+                        bucket["injected"] += 1
+                        if mid in acted_ids:
+                            bucket["used"] += 1
+                seen_exp: set = set()
+                for exp in exposures:
+                    if not isinstance(exp, dict):
+                        continue
+                    mid = exp.get("id")
+                    if not isinstance(mid, int) or isinstance(mid, bool) or mid in seen_exp or mid not in breakdown_labels:
+                        continue
+                    seen_exp.add(mid)
+                    channel = str(exp.get("channel") or "unknown")
+                    rank = int(exp.get("rank") or 0)
+                    rank_label = f"rank {rank}" if 1 <= rank <= 3 else ("rank 4+" if rank >= 4 else "unknown")
+                    for groups, name in ((acted_by_channel, channel), (acted_by_rank, rank_label)):
+                        bucket = groups.setdefault(name, {"injected": 0, "used": 0})
                         bucket["injected"] += 1
                         if mid in acted_ids:
                             bucket["used"] += 1
@@ -491,7 +531,8 @@ class LoggedDatabase(MemoryDatabase):
             "days": days, "confident_sim": CONFIDENT_SIM, "chars_per_token": CHARS_PER_TOKEN,
             "recalls": row["n"], "confident": row["confident"], "degraded": row["degraded"],
             "used": use["used"], "injected": use["injected"],
-            "acted_by_scope": acted_by_scope, "acted_by_kind": acted_by_kind, "acted_days": acted_days,
+            "acted_by_scope": acted_by_scope, "acted_by_kind": acted_by_kind,
+            "acted_by_channel": acted_by_channel, "acted_by_rank": acted_by_rank, "acted_days": acted_days,
             "acted_boosted_scopes": boosted_scopes,
             "served_tokens": row["served"] // CHARS_PER_TOKEN,
             "baseline_tokens": row["baseline"] // CHARS_PER_TOKEN,
