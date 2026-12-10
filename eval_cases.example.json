@@ -1,0 +1,70 @@
+[
+ {
+  "query": "kenapa numpy crash di server",
+  "needle": "NumPy 2.x crash"
+ },
+ {
+  "query": "port berapa memory-core jalan",
+  "needle": "port 8420"
+ },
+ {
+  "query": "embedding model yang dipakai memory-core",
+  "needle": "qwen3-embedding-0.6b dari API"
+ },
+ {
+  "query": "apakah memory-core otomatis nyimpen memori",
+  "needle": "tidak menangkap otomatis"
+ },
+ {
+  "query": "rtk hook disabled when",
+  "needle": "rtk PreToolUse hook skips"
+ },
+ {
+  "query": "gemini cli can't run shell commands headless",
+  "needle": "cannot execute shell commands headless"
+ },
+ {
+  "query": "remove debug bridge from iOS app",
+  "needle": "skill: ios-clean |"
+ },
+ {
+  "query": "save my progress so I can resume later",
+  "needle": "skill: context-save |"
+ },
+ {
+  "query": "bloom and depth of field effects in three.js",
+  "needle": "skill: threejs-postprocessing |"
+ },
+ {
+  "query": "reverse engineer router firmware for vulnerabilities",
+  "needle": "skill: firmware-pentest |"
+ },
+ {
+  "query": "analyze a suspicious binary and write YARA rules",
+  "needle": "skill: malware-analysis |"
+ },
+ {
+  "query": "improve search engine ranking of my site",
+  "needle": "skill: seo |"
+ },
+ {
+  "query": "reproducible dev environment with nix",
+  "needle": "skill: flox-environments |"
+ },
+ {
+  "query": "check router config before deploying",
+  "needle": "skill: network-config-validation |"
+ },
+ {
+  "query": "animation jank optimize gsap",
+  "needle": "skill: gsap-performance |"
+ },
+ {
+  "query": "spring boot unit tests with mockito",
+  "needle": "skill: springboot-tdd |"
+ },
+ {
+  "query": "prove it works before saying done",
+  "needle": "skill: verification-before-completion |"
+ }
+]

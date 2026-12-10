@@ -17,6 +17,17 @@ EMBEDDING_DIM = 1024
 RERANK_API_URL = os.getenv("RERANK_API_URL", "https://openrouter.ai/api/v1/rerank")
 RERANK_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 RERANK_MODEL = os.getenv("RERANK_MODEL", "qwen/qwen3-reranker-8b")
+# Share RRF keeps in the final order: relevance + weight * (rrf / top rrf). At 0.05 the whole
+# RRF spread (incl. acted boost + verified bonus) can flip a relevance gap of at most 0.05, so
+# clear cross-encoder margins still win and the RRF bonuses break near-ties instead of evaporating.
+RERANK_RRF_WEIGHT = float(os.getenv("RERANK_RRF_WEIGHT", "0.05"))
+
+# Standing answers (standing.py): an OpenAI-compatible chat endpoint; empty key turns them off
+SYNTH_API_URL = os.getenv("SYNTH_API_URL", "https://openrouter.ai/api/v1/chat/completions")
+SYNTH_API_KEY = os.getenv("SYNTH_API_KEY", RERANK_API_KEY)
+SYNTH_MODEL = os.getenv("SYNTH_MODEL", "anthropic/claude-haiku-5.5")
+# OpenRouter routing that only uses zero-data-retention endpoints and fails instead of falling back
+OPENROUTER_ZDR = {"provider": {"zdr": True, "data_collection": "deny", "require_parameters": True}}
 
 # Server Bindings
 HOST = os.getenv("HOST", "0.0.0.0")

@@ -735,7 +735,7 @@ def test_open_handoffs_repo_first_recent_and_context_pack_hits(tmp_path):
 def test_weak_queries_leave_out_automatic_hook_recalls(tmp_path):
     from usage import current_source
     db = LoggedDatabase(tmp_path / "test_weak_hook.db")
-    for source, query in (("rest", "deliberate gap"), ("hook", "chit-chat prompt")):
+    for source, query in (("rest", "deliberate gap"), ("hook", "chit-chat prompt"), ("eval", "benchmark case")):
         token = current_source.set(source)
         try:
             db._log("recall", scope="project:app", query=query, k=3, top_score=0.1)

@@ -40,6 +40,13 @@ def add(session_id: Any, ids: Iterable[int]) -> None:
     path.write_text(json.dumps(sorted(load(session_id) | new)))
 
 
+def reset(session_id: Any) -> None:
+    """Forget what this session was shown, as after a compaction drops it from context."""
+    path = _path(session_id)
+    if path:
+        path.unlink(missing_ok=True)
+
+
 def ids_in(text: str) -> Set[int]:
     """The memory ids an injected context block shows."""
     return {int(m) for m in INJECTED_ID.findall(text)}

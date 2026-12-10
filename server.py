@@ -14,10 +14,10 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
-from config import HOST, PORT, TOKENS
+from config import HOST, PORT, TOKENS, RERANK_RRF_WEIGHT
 from embedder import EmbedderClient, EmbeddingError, CircuitOpenError, is_input_rejected
 from reranker import RerankerClient, RerankError, RERANK_CANDIDATES
-from database import BULK_KINDS, redact_secrets, SupersedeError
+from database import BULK_KINDS, clean_anchors, redact_secrets, SupersedeError
 from usage import CHANGES_DAYS, LoggedDatabase, current_agent, current_source, summarize_boost_rerank
 import os
 import skills
@@ -71,6 +71,24 @@ def degraded_flag(q_emb: Optional[List[float]]) -> Dict[str, str]:
     return {} if q_emb is not None else {"degraded": "bm25_only"}
 
 
+def blend_rrf_into_rerank(candidates: List[Dict[str, Any]], ranked: List[Tuple[int, float]], k: int) -> List[Dict[str, Any]]:
+    """Order by relevance plus a capped share of RRF, keeping rerank_score itself pure.
+
+    Candidates arrive in boosted RRF order, where rrf_score carries the acted-scope boost and
+    the verified trust bonus; sorting by relevance alone discarded both whenever the reranker
+    was on. Normalizing by the top candidate bounds the RRF term to RERANK_RRF_WEIGHT, so a
+    clear relevance margin still wins and the bonuses only decide near-ties. rerank_score
+    stays the raw cross-encoder score because the prompt hook gates injection on it.
+    """
+    top_rrf = max((c.get("rrf_score", 0.0) for c in candidates), default=0.0)
+    scored = [
+        (score + RERANK_RRF_WEIGHT * (candidates[i].get("rrf_score", 0.0) / top_rrf if top_rrf > 0 else 0.0), i, score)
+        for i, score in ranked
+    ]
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [{**candidates[i], "rerank_score": round(score, 4)} for _, i, score in scored[:k]]
+
+
 async def recall_ranked(query: str, q_emb: Optional[List[float]], k: int, **filters: Any) -> List[Dict[str, Any]]:
     """Hybrid recall, reordered by the cross-encoder reranker when it is configured and healthy.
 
@@ -89,7 +107,7 @@ async def recall_ranked(query: str, q_emb: Optional[List[float]], k: int, **filt
     boost_rerank = None
     try:
         ranked = await reranker.rerank(query, [c["content"] for c in candidates])
-        results = [{**candidates[i], "rerank_score": round(score, 4)} for i, score in ranked[:k]]
+        results = blend_rrf_into_rerank(candidates, ranked, k)
         boost_rerank = summarize_boost_rerank(promoted, candidates, results, k)
     except RerankError as exc:
         log.warning("rerank unavailable, keeping RRF order: %s", exc)
@@ -119,6 +137,17 @@ def source_ref(source: Optional[str]) -> Optional[Dict[str, str]]:
     if not source or not source.strip():
         return None
     return {"ref": source.strip()[:MAX_SOURCE_CHARS]}
+
+
+class Anchor(BaseModel):
+    path: Annotated[str, StringConstraints(min_length=1, max_length=500)]
+    contains: Optional[Annotated[str, StringConstraints(min_length=1, max_length=200)]] = None
+
+
+def anchor_list(anchors: Optional[List[Anchor]]) -> Optional[List[Dict[str, str]]]:
+    """Normalized anchors for the memories.source column; ValueError becomes a ToolError/422 at the edges."""
+    cleaned = clean_anchors([a.model_dump(exclude_none=True) for a in anchors] if anchors else None)
+    return cleaned or None
 
 
 def with_conflict_hint(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -175,6 +204,7 @@ async def build_context_pack(scope: str, query: Optional[str], k: int,
         "memories": memories,
         "recent_episodes": episodes,
         "to_verify": to_verify,
+        "standing_answer": await asyncio.to_thread(db.standing_answer, scope) if scope else None,
         "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope),
         **degraded,
     }, scope)
@@ -335,12 +365,13 @@ async def memory_remember(
     supersedes: Optional[int] = None,
     tags: Optional[List[str]] = None,
     agent_id: Optional[str] = None,
-    source: Optional[str] = None
+    source: Optional[str] = None,
+    anchors: Optional[List[Anchor]] = None
 ) -> Dict[str, Any]:
     """Remember one or more atomic, standalone facts, handoffs, or procedures.
     Duplicates at similarity >= 0.90 in the same scope are skipped (not inserted) and reported. Redacts secrets automatically.
     Returns conflict_candidates when active memories in the same scope score 0.62-0.89 similarity so outdated facts can be retired.
-    
+
     Args:
         facts: List of short standalone sentences (one fact per string)
         kind: Kind of memory ('fact', 'handoff', 'procedure', 'episode', 'core')
@@ -349,12 +380,19 @@ async def memory_remember(
         tags: Optional category tags
         agent_id: Identifier of the agent writing this memory
         source: Where the fact came from (URL, file path, commit, or "user said"), kept as provenance
+        anchors: Files the facts describe, as {path, contains?} (path relative to the repo or absolute;
+            contains is a substring the file must still hold). The SessionStart hook rechecks them
+            locally and auto-verifies the fact while they hold. At most 3.
     """
     if not facts:
         return {"saved_ids": [], "near_duplicates": [], "conflict_candidates": [], "count": 0}
     too_long = [i for i, f in enumerate(facts[:MAX_FACTS]) if len(f) > MAX_FACT_CHARS]
     if too_long:
         raise ToolError(f"facts {too_long} exceed {MAX_FACT_CHARS} characters; split them into atomic facts")
+    try:
+        cleaned_anchors = anchor_list(anchors)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
 
     facts = [redact_secrets(f) for f in facts[:MAX_FACTS]]
     embedding_failed = False
@@ -373,7 +411,7 @@ async def memory_remember(
         scope=scope,
         supersedes=supersedes,
         tags=tags,
-        source=source_ref(source),
+        source={**(source_ref(source) or {}), **({"anchors": cleaned_anchors} if cleaned_anchors else {})} or None,
         created_by=mcp_author(agent_id)
     )
     if embedding_failed:
@@ -406,7 +444,7 @@ def memory_verify(id: int, ok: bool = True, note: str = "") -> Dict[str, Any]:
 
 def verify_memory(memory_id: int, ok: bool, note: str) -> Dict[str, Any]:
     if ok:
-        return {"id": memory_id, "verified": db.verify(memory_id)}
+        return {"id": memory_id, "verified": db.verify(memory_id, note)}
     reason = f"failed verification: {note}" if note else "failed verification"
     return {"id": memory_id, "retired": db.forget(memory_id, reason), "reason": reason}
 
@@ -507,6 +545,7 @@ class RememberRequest(BaseModel):
     supersedes: Optional[int] = None
     tags: Optional[List[str]] = None
     source: Optional[Annotated[str, StringConstraints(max_length=MAX_SOURCE_CHARS)]] = None
+    anchors: Optional[List[Anchor]] = Field(default=None, max_length=3)
     dedup: bool = True
 
 class RecallRequest(BaseModel):
@@ -597,8 +636,8 @@ async def embedding_unavailable(_: Request, exc: Exception):
 async def supersede_conflict(_: Request, exc: SupersedeError):
     return JSONResponse({"detail": str(exc)}, status_code=409)
 
-# Callers may label automatic traffic so usage stats can tell it apart from deliberate agent calls.
-TRAFFIC_SOURCES = {"hook"}
+# Callers may label automatic traffic (hooks, benchmark runs) so usage stats can tell it apart from deliberate agent calls.
+TRAFFIC_SOURCES = {"hook", "eval"}
 
 
 async def verify_token(authorization: Optional[str] = Header(None),
@@ -671,7 +710,12 @@ async def save_facts(facts: List[str], *, kind: str, scope: str, source: Optiona
 
 @app.post("/api/v1/remember")
 async def remember_api(req: RememberRequest, agent: str = Depends(verify_token)):
-    return await save_facts(req.facts, kind=req.kind, scope=req.scope, source=source_ref(req.source),
+    try:
+        cleaned_anchors = anchor_list(req.anchors)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    source = {**(source_ref(req.source) or {}), **({"anchors": cleaned_anchors} if cleaned_anchors else {})} or None
+    return await save_facts(req.facts, kind=req.kind, scope=req.scope, source=source,
                             created_by=agent, supersedes=req.supersedes, tags=req.tags, dedup=req.dedup)
 
 @app.post("/api/v1/recall")
@@ -743,8 +787,11 @@ def browse_api(scope: Optional[str] = None, kind: Optional[str] = None, state: s
                q: Optional[str] = None, limit: int = 25, offset: int = 0, agent: str = Depends(verify_token)):
     page = db.browse(scope=db.resolve_scope(scope), kind=kind, state=state, q=q, limit=min(max(limit, 1), 200), offset=max(offset, 0))
     hits = db.hit_map()
+    acted = db.acted_map() if hasattr(db, "acted_map") else {}
     for item in page["items"]:
         item.update(hits.get(item["id"], {"hits": 0, "last_recalled": None}))
+        item.update(acted.get(item["id"], {"injected": 0, "used": 0}))
+        item["acted_rate"] = round(item["used"] / item["injected"], 4) if item["injected"] else None
     return page
 
 

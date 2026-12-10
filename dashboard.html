@@ -768,9 +768,9 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
       </div>
       <div class="controls">
         <label class="sr" for="fFocus">Focus</label>
-        <select id="fFocus"><option value="">Every card</option><option value="handoff">Open handoffs</option><option value="verify">Unchecked 30+ days</option><option value="dormant">Dormant 14+ days</option><option value="verified">Verified</option></select>
+        <select id="fFocus"><option value="">Every card</option><option value="handoff">Open handoffs</option><option value="verify">Unchecked 30+ days</option><option value="dormant">Dormant 14+ days</option><option value="deadweight">Dead weight: shown, never acted on</option><option value="verified">Verified</option></select>
         <label class="sr" for="fSort">Sort</label>
-        <select id="fSort"><option value="new">Newest first</option><option value="hits">Most returned</option><option value="recent">Recently returned</option><option value="stale">Longest unchecked</option></select>
+        <select id="fSort"><option value="new">Newest first</option><option value="hits">Most returned</option><option value="recent">Recently returned</option><option value="stale">Longest unchecked</option><option value="acted">Acted-on rate</option></select>
         <div class="seg" role="group" aria-label="Layout" id="layoutSeg">
           <button type="button" data-layout="cards" aria-pressed="true">Cards</button>
           <button type="button" data-layout="table" aria-pressed="false">Table</button>
@@ -1041,7 +1041,9 @@ const ageDays = (s) => (Date.now() - toMs(s)) / DAY_MS;
 const isOpenHandoff = (m) => !m.valid_to && m.kind === "handoff";
 const needsVerify = (m) => !m.valid_to && !isBulk(m) && m.kind !== "handoff" && ageDays(m.verified_at || m.valid_from) > STALE_DAYS;
 const isDormant = (m) => !m.valid_to && !isBulk(m) && !m.hits && ageDays(m.valid_from) > DORMANT_DAYS;
-const FOCUS = { handoff: isOpenHandoff, verify: needsVerify, dormant: isDormant, verified: (m) => !m.valid_to && !!m.verified_at };
+const actedRate = (m) => (m.injected ? (m.used || 0) / m.injected : null);
+const isDeadWeight = (m) => !m.valid_to && !isBulk(m) && (m.injected || 0) >= 5 && !(m.used || 0);
+const FOCUS = { handoff: isOpenHandoff, verify: needsVerify, dormant: isDormant, deadweight: isDeadWeight, verified: (m) => !m.valid_to && !!m.verified_at };
 const wordSet = (s) => new Set(String(s).toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) || []);
 function overlap(a, b) {
   let inter = 0;
@@ -1060,6 +1062,22 @@ function freshness(m) {
   return d > STALE_DAYS ? { cls: "stale", label: `unchecked ${Math.floor(d)}d` } : { cls: "new", label: "not checked yet" };
 }
 function freshEl(m) { const f = freshness(m); return f ? h("span", { class: "fresh f-" + f.cls }, f.label) : null; }
+function actedEl(m) {
+  if (!m.injected || isBulk(m)) return null;
+  const rate = actedRate(m);
+  const pct = Math.round(rate * 100);
+  const label = `${fmtN(m.used || 0)} of ${fmtN(m.injected)} acted on · ${pct}%`;
+  const cls = "fresh " + (rate >= 0.5 ? "f-ok" : rate >= 0.2 ? "f-new" : "f-stale");
+  return h("span", { class: cls, title: `Injected into sessions ${fmtN(m.injected)} times; the session acted on it ${fmtN(m.used || 0)} times` }, label);
+}
+function anchorLine(m) {
+  const src = m && typeof m.source === "object" ? m.source : null;
+  const anchors = src && Array.isArray(src.anchors) ? src.anchors : [];
+  if (!anchors.length) return null;
+  const shown = anchors.map((a) => a.path + (a.contains ? ` ∋ “${a.contains}”` : "")).join(" · ");
+  return h("p", { class: "fine", style: "margin:0 0 8px" },
+    "Anchored: ", h("code", null, shown), " — the session-start hook rechecks these and auto-verifies while they hold.");
+}
 
 async function fetchCorpus() {
   const items = [];
@@ -1887,6 +1905,13 @@ const SORTS = {
   hits: (a, b) => (b.hits || 0) - (a.hits || 0) || b.id - a.id,
   recent: (a, b) => (toMs(b.last_recalled) || 0) - (toMs(a.last_recalled) || 0) || b.id - a.id,
   stale: (a, b) => toMs(a.verified_at || a.valid_from) - toMs(b.verified_at || b.valid_from) || a.id - b.id,
+  acted: (a, b) => {
+    const ra = actedRate(a), rb = actedRate(b);
+    if (ra === null && rb === null) return b.id - a.id;
+    if (ra === null) return 1;
+    if (rb === null) return -1;
+    return rb - ra || (b.injected || 0) - (a.injected || 0) || b.id - a.id;
+  },
 };
 function stackItems(corpus) {
   const words = $("q").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -1952,7 +1977,8 @@ function memRow(m, maxHits) {
     h("td", { class: "mono" }, m.scope, h("small", null, kindChip(m), isOpenHandoff(m) ? " open" : "")),
     h("td", { class: "mono" }, timeEl(m.valid_from), h("small", null, m.created_by)),
     h("td", { class: "mono hits" }, hits ? `${fmtN(hits)}×` : "never", h("span", { class: "track" }, fill),
-      m.last_recalled ? h("small", null, "last ", timeEl(m.last_recalled)) : null),
+      m.last_recalled ? h("small", null, "last ", timeEl(m.last_recalled)) : null,
+      actedEl(m)),
     h("td", { class: "mono" }, m.valid_to ? h("span", null, "retired ", timeEl(m.valid_to)) : freshEl(m) || "—"));
 }
 
@@ -1968,6 +1994,7 @@ function card(m, maxHits) {
       openHandoff ? stamp("handoff", "handoff") : kindChip(m),
       isBulk(m) || $("fScope").value === m.scope ? null : h("span", null, m.scope),
       freshEl(m),
+      actedEl(m),
       h("span", null, "by " + m.created_by),
       h("span", null, "written ", timeEl(m.valid_from)),
       h("span", { class: "heat" }, hits ? `returned ${hits}×` : "never returned"),
@@ -2519,6 +2546,8 @@ function drawerBody(m) {
     h("li", { class: "done" }, h("b", null, "Written"), h("span", null, fmtAbs(m.valid_from)), h("span", null, "by " + m.created_by)),
     h("li", { class: hits ? "done" : "" }, h("b", null, "Returned"), h("span", null, hits ? `${fmtN(hits)} ${plural(hits, "time", "times")}` : "not yet"),
       hits ? h("span", null, "last ", timeEl(m.last_recalled)) : null),
+    h("li", { class: m.injected ? "done" : "" }, h("b", null, "Acted on"),
+      h("span", null, m.injected ? `${fmtN(m.used || 0)} of ${fmtN(m.injected)} injections · ${Math.round(((m.used || 0) / m.injected) * 100)}%` : "no exposure recorded yet")),
     retired ? h("li", { class: "end" }, h("b", null, "Retired"), h("span", null, fmtAbs(m.valid_to)))
       : h("li", null, h("b", null, "Still held"), h("span", null, "valid since ", timeEl(m.valid_from))));
   const fields = [["kind", m.kind], ["scope", m.scope], ["tags", (m.tags || []).map((t) => "#" + t).join(" ") || "none"],
@@ -2537,6 +2566,7 @@ function drawerBody(m) {
     h("div", { class: "d-state" }, stamp(retired ? "retired" : "held", retired ? "retired" : "held"), h("span", null, `${m.kind} · ${m.scope}`),
       !retired ? h("button", { class: "btn small", type: "button", style: "margin-left:auto", onclick: () => retireCard(m) }, m.kind === "handoff" ? "Resolve handoff" : "Retire card") : null),
     h("blockquote", { class: "d-text" + (retired ? " is-retired" : "") }, m.content),
+    anchorLine(m),
     retired ? null : drawerActions(m),
     life,
     h("dl", { class: "kv" }, fields.filter(([, v]) => v).map(([k, v]) => [h("dt", null, k), h("dd", null, v)])),

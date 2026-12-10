@@ -60,7 +60,7 @@ CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
 RECALLED_IDS = """
     SELECT CAST(j.value AS INTEGER) AS mid, COUNT(*) AS hits, MAX(e.ts) AS last_ts
     FROM events e, json_each(e.result_ids) j
-    WHERE e.type IN ('recall', 'search_docs', 'context_pack')
+    WHERE e.type IN ('recall', 'search_docs', 'context_pack') AND e.source != 'eval'
     GROUP BY mid
 """
 
@@ -436,9 +436,12 @@ class LoggedDatabase(MemoryDatabase):
                   detail={"missing": out["missing"]})
         return out
 
-    def verify(self, memory_id):
-        ok = super().verify(memory_id)
-        self._log("verify", ids=[memory_id], detail={"verified": ok})
+    def verify(self, memory_id, note: str = ""):
+        ok = super().verify(memory_id, note)
+        detail: Dict[str, Any] = {"verified": ok}
+        if note:
+            detail["note"] = note[:200]
+        self._log("verify", ids=[memory_id], detail=detail)
         return ok
 
     # ---- analytics -----------------------------------------------------
@@ -447,6 +450,33 @@ class LoggedDatabase(MemoryDatabase):
         with self._get_conn() as conn:
             return {r["mid"]: {"hits": r["hits"], "last_recalled": r["last_ts"]}
                     for r in conn.execute(RECALLED_IDS)}
+
+    def acted_map(self) -> Dict[int, Dict[str, int]]:
+        """Per-memory injected/acted counts over all exposure-carrying used events (no window).
+
+        Exposure events are the newer clients that send injected_ids / injected_exposures; an id's
+        true denominator includes pre-exposure sessions, so rates read low for old memories."""
+        out: Dict[int, Dict[str, int]] = {}
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                """SELECT result_ids,
+                          json_extract(detail, '$.injected_ids') injected_ids,
+                          json_extract(detail, '$.injected_exposures') injected_exposures
+                   FROM events WHERE type = 'used'
+                     AND (json_extract(detail, '$.injected_ids') IS NOT NULL
+                          OR json_extract(detail, '$.injected_exposures') IS NOT NULL)""").fetchall()
+        for r in rows:
+            reacted = set(json.loads(r["result_ids"] or "[]"))
+            injected = set(json.loads(r["injected_ids"] or "[]"))
+            for exp in json.loads(r["injected_exposures"] or "[]"):
+                if isinstance(exp, dict) and isinstance(exp.get("id"), int):
+                    injected.add(exp["id"])
+            for mid in injected:
+                counts = out.setdefault(mid, {"injected": 0, "used": 0})
+                counts["injected"] += 1
+                if mid in reacted:
+                    counts["used"] += 1
+        return out
 
     def usage_stats(self, days: int = 30) -> Dict[str, Any]:
         since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
@@ -472,6 +502,7 @@ class LoggedDatabase(MemoryDatabase):
             acted_by_kind: Dict[str, Dict[str, int]] = {}
             acted_by_channel: Dict[str, Dict[str, int]] = {}
             acted_by_rank: Dict[str, Dict[str, int]] = {}
+            acted_per_memory: Dict[int, Dict[str, int]] = {}
             breakdown_labels: Dict[int, Any] = {}
             for r in conn.execute(
                     """SELECT result_ids,
@@ -506,6 +537,10 @@ class LoggedDatabase(MemoryDatabase):
                         bucket["injected"] += 1
                         if mid in acted_ids:
                             bucket["used"] += 1
+                    per = acted_per_memory.setdefault(mid, {"injected": 0, "used": 0})
+                    per["injected"] += 1
+                    if mid in acted_ids:
+                        per["used"] += 1
                 seen_exp: set = set()
                 for exp in exposures:
                     if not isinstance(exp, dict):
@@ -566,7 +601,7 @@ class LoggedDatabase(MemoryDatabase):
                     ORDER BY id LIMIT 20""")]
             weak = [dict(r) for r in conn.execute(
                 """SELECT ts, agent, scope, query, top_score FROM events
-                   WHERE type = 'recall' AND source != 'hook'
+                   WHERE type = 'recall' AND source NOT IN ('hook', 'eval')
                      AND json_extract(detail, '$.degraded') IS NULL
                      AND (top_score IS NULL OR top_score < ?) AND ts >= ?
                    ORDER BY id DESC LIMIT 10""", (CONFIDENT_SIM, since))]
@@ -580,6 +615,7 @@ class LoggedDatabase(MemoryDatabase):
             "used": use["used"], "injected": use["injected"],
             "acted_by_scope": acted_by_scope, "acted_by_kind": acted_by_kind,
             "acted_by_channel": acted_by_channel, "acted_by_rank": acted_by_rank, "acted_days": acted_days,
+            "acted_per_memory": {str(mid): counts for mid, counts in acted_per_memory.items()},
             "acted_boosted_scopes": boosted_scopes, "boost_rerank": boost_rerank,
             "served_tokens": row["served"] // CHARS_PER_TOKEN,
             "baseline_tokens": row["baseline"] // CHARS_PER_TOKEN,
@@ -652,5 +688,6 @@ class LoggedDatabase(MemoryDatabase):
                    WHERE EXISTS (SELECT 1 FROM json_each(e.result_ids) j WHERE CAST(j.value AS INTEGER) = ?)
                    ORDER BY e.id DESC LIMIT 20""", (memory_id,)).fetchall()
         hit = self.hit_map().get(memory_id, {"hits": 0, "last_recalled": None})
+        acted = self.acted_map().get(memory_id, {"injected": 0, "used": 0})
         return {**dict(m), "tags": json.loads(m["tags"] or "[]"), "source": json.loads(m["source"] or "{}"),
-                **hit, "events": [dict(e) for e in evs]}
+                **hit, **acted, "events": [dict(e) for e in evs]}

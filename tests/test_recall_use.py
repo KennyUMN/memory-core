@@ -146,6 +146,22 @@ async def test_used_breakdown_attributes_injections_by_scope_and_kind(db):
 
 
 @pytest.mark.asyncio
+async def test_acted_per_memory_and_map_count_injections_per_id(db):
+    other = db.remember(["two"], [None], scope="project:y", kind="handoff")["saved_ids"][0]
+    assert other == 2
+    await post_used({"ids": [1], "injected": 2, "session_id": "s1", "injected_ids": [1, 2]})
+    await post_used({"ids": [], "injected": 1, "session_id": "s2",
+                     "injected_exposures": [{"id": 1, "channel": "prompt_recall", "rank": 2}]})
+    stats = db.usage_stats(days=1)
+    assert stats["acted_per_memory"] == {
+        "1": {"injected": 2, "used": 1},
+        "2": {"injected": 1, "used": 0},
+    }
+    assert db.acted_map()[1] == {"injected": 2, "used": 1}
+    assert db.memory_detail(1)["injected"] == 2 and db.memory_detail(1)["used"] == 1
+
+
+@pytest.mark.asyncio
 async def test_used_breakdown_is_empty_for_count_only_reports(db):
     resp = await post_used({"ids": [1], "injected": 3, "session_id": "s1"})
     assert resp.status_code == 200
@@ -470,12 +486,22 @@ async def test_recall_ranked_logs_boost_overwrite_and_aggregates_in_usage_stats(
                         lambda self, *a, **kw: self.apply_acted_boost_with_promotions(base_rows))
     monkeypatch.setattr(server.reranker, "api_key", "test-key")
 
-    # 1. Cross-encoder overwrites the boost (puts global back on top, proj back to rank 1).
+    # 1. A clear cross-encoder margin still wins: the RRF blend only breaks near-ties, so a
+    # 0.55 relevance gap overwrites the boost exactly as before.
     async def overwrite_rerank(_query, _docs):
         return [(1, 0.95), (0, 0.40)]
     monkeypatch.setattr(server.reranker, "rerank", overwrite_rerank)
     res1 = await server.recall_ranked("deploy", emb, k=2, scope=None)
     assert [r["id"] for r in res1] == [glob_id, proj_id]
+
+    # 1b. A near-tie now survives: boosted RRF order breaks the tie instead of pure relevance.
+    # Gap 0.002 < weight(0.05) * rrf-share diff (0.05 * 0.002/0.014 = 0.0071).
+    async def near_tie_rerank(_query, _docs):
+        return [(1, 0.502), (0, 0.500)]
+    monkeypatch.setattr(server.reranker, "rerank", near_tie_rerank)
+    res_tie = await server.recall_ranked("deploy", emb, k=2, scope=None)
+    assert [r["id"] for r in res_tie] == [proj_id, glob_id]
+    assert res_tie[0]["rerank_score"] == 0.5
 
     # 2. Cross-encoder agrees with the boost (keeps proj on top), also while degraded to BM25.
     async def keep_rerank(_query, _docs):
@@ -491,10 +517,11 @@ async def test_recall_ranked_logs_boost_overwrite_and_aggregates_in_usage_stats(
     await server.recall_ranked("deploy", emb, k=2, scope=None)
 
     stats = db.usage_stats(days=1)
-    assert stats["boost_rerank"] == {"recalls": 2, "promoted": 2, "survived": 1, "overwritten": 1}
+    assert stats["boost_rerank"] == {"recalls": 3, "promoted": 3, "survived": 2, "overwritten": 1}
     with db._get_conn() as conn:
         details = [json.loads(r[0]) if r[0] else None for r in conn.execute(
             "SELECT detail FROM events WHERE type = 'recall' ORDER BY id")]
     assert details[0] == {"boost_rerank": {"promoted": 1, "survived": 0, "overwritten": 1}}
-    assert details[1] == {"degraded": "bm25_only", "boost_rerank": {"promoted": 1, "survived": 1, "overwritten": 0}}
-    assert details[2] == {}
+    assert details[1] == {"boost_rerank": {"promoted": 1, "survived": 1, "overwritten": 0}}
+    assert details[2] == {"degraded": "bm25_only", "boost_rerank": {"promoted": 1, "survived": 1, "overwritten": 0}}
+    assert details[3] == {}

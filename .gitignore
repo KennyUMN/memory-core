@@ -4,6 +4,8 @@ tokens.json
 *.env
 
 # runtime data
+eval_cases.json
+eval_corpus*.jsonl
 data/
 backups/
 *.db

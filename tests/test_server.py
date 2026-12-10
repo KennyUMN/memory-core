@@ -42,6 +42,7 @@ class FakeDatabase:
         self.missing: List[Tuple[int, str]] = []
         self.profiles: Dict[str, str] = {}
         self.forget_calls: List[Tuple[int, str]] = []
+        self.verify_notes: List[Tuple[int, str]] = []
 
     def newest_in_scope(self, scope: Optional[str] = None) -> Optional[str]:
         return None
@@ -72,6 +73,7 @@ class FakeDatabase:
             "scope": scope,
             "supersedes": supersedes,
             "tags": tags,
+            "source": source,
             "created_by": created_by,
             "current_agent": current_agent.get(),
             "current_source": current_source.get(),
@@ -178,6 +180,10 @@ class FakeDatabase:
         self.forget_calls.append((memory_id, reason))
         return True
 
+    def verify(self, memory_id: int, note: str = "") -> bool:
+        self.verify_notes.append((memory_id, note))
+        return True
+
 
 @pytest.fixture
 def fake_db(monkeypatch):
@@ -235,6 +241,41 @@ async def test_remember_api_when_embedder_succeeds(fake_db, monkeypatch):
     assert data["saved_ids"] == [1, 2]
     assert data.get("embedding_pending") is None or data.get("embedding_pending") is False
     assert fake_db.remember_calls[0]["embeddings"] == dummy_vecs
+
+
+async def test_remember_api_stores_anchors_in_source(fake_db, monkeypatch):
+    monkeypatch.setattr(server.embedder, "embed_passages", lambda texts: asyncio.sleep(0, [[0.1] * 1024]))
+
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/api/v1/remember",
+            json={"facts": ["memory-core runs on port 8420"], "scope": "project:test",
+                  "source": "config.py", "anchors": [{"path": "config.py", "contains": "8420"}]},
+            headers=AUTH_HEADER,
+        )
+    assert resp.status_code == 200
+    assert fake_db.remember_calls[-1]["source"] == {
+        "ref": "config.py", "anchors": [{"path": "config.py", "contains": "8420"}]}
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/api/v1/remember",
+            json={"facts": ["bad anchor fact"], "anchors": [{"path": "a.py"}, {"path": "b.py"},
+                                                             {"path": "c.py"}, {"path": "d.py"}]},
+            headers=AUTH_HEADER,
+        )
+    assert resp.status_code == 422
+
+
+async def test_verify_api_passes_the_note_through(fake_db):
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post("/api/v1/verify",
+                                 json={"id": 7, "ok": True, "note": "anchor check passed"},
+                                 headers=AUTH_HEADER)
+    assert resp.status_code == 200 and resp.json()["verified"] is True
+    assert fake_db.verify_notes == [(7, "anchor check passed")]
 
 
 async def test_mcp_memory_remember_when_embedder_fails(fake_db, monkeypatch):
@@ -357,11 +398,11 @@ async def test_recall_source_header_labels_hook_traffic_and_ignores_unknown_valu
     monkeypatch.setattr(server.embedder, "embed_query", no_embedding)
     transport = ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        for value in ("hook", "dashboard-admin", None):
+        for value in ("hook", "eval", "dashboard-admin", None):
             headers = {**AUTH_HEADER, **({"X-Memory-Source": value} if value else {})}
             resp = await client.post("/api/v1/recall", json={"query": "q"}, headers=headers)
             assert resp.status_code == 200
-    assert [c["current_source"] for c in fake_db.recall_calls] == ["hook", "rest", "rest"]
+    assert [c["current_source"] for c in fake_db.recall_calls] == ["hook", "eval", "rest", "rest"]
 
 
 async def test_lifespan_starts_and_cancels_cleanly(monkeypatch):

@@ -29,6 +29,7 @@ GIT_TIMEOUT = 2.0
 PACK_K = 5
 MAX_CONTEXT_CHARS = 1600
 MAX_FACT_CHARS = 160
+MAX_STANDING_CHARS = 240
 CHARS_PER_TOKEN = 4
 CLIP_HINT = "Lines ending in [~N tok] are cut short; memory_get(ids) returns the full text."
 # Quoted facts were written by other agents, so they must never read as orders.
@@ -100,12 +101,14 @@ def any_clipped(facts: List[Dict[str, Any]]) -> bool:
     return any(len(_flat(f.get("content", ""))) > MAX_FACT_CHARS for f in facts)
 
 
-def render(scope: str, pack: Dict[str, Any], host: Optional[str] = None) -> str:
+def render(scope: str, pack: Dict[str, Any], host: Optional[str] = None, handoffs_only: bool = False) -> str:
     """The startup brief text, or "" when nothing in the pack needs attention.
 
     A git baton written on a host other than `host` is labeled, so this session does not redo work
-    that is still sitting uncommitted or unpushed on another machine."""
+    that is still sitting uncommitted or unpushed on another machine. `handoffs_only` keeps just the
+    open handoffs, the brief a compacted session gets: prompt recall brings back other facts on demand."""
     lines = []
+    cwd = pack.get("_cwd_anchor_root") or ""  # run() sets this so anchored_tag can resolve relative paths
     similar = [s["scope"] for s in (pack.get("scope_hint") or {}).get("similar_scopes", [])]
     if similar:
         lines.append(f"- Nothing is stored under {scope}; this repo's memories may be under "
@@ -114,10 +117,13 @@ def render(scope: str, pack: Dict[str, Any], host: Optional[str] = None) -> str:
     handoffs = [h for h in (pack.get("open_handoffs") or []) if h.get("scope") in (None, scope)]
     memories = [m for m in (pack.get("memories") or []) if m.get("scope") == scope]
     stale = pack.get("to_verify") or []
+    standing = pack.get("standing_answer")
+    if handoffs_only:
+        memories, stale, standing = [], [], None
 
-    if handoffs or memories or stale:
+    if handoffs or memories or stale or standing:
         lines.append(f"  {DATA_NOTICE}")
-    if any_clipped(handoffs + memories + stale):
+    if any_clipped(handoffs + memories + stale) or (standing and len(_flat(standing["content"])) > MAX_STANDING_CHARS):
         lines.append(f"  {CLIP_HINT}")
     if handoffs:
         lines.append("- Open handoffs for this repo (when resolved, retire with memory_forget(id, reason)):")
@@ -127,13 +133,17 @@ def render(scope: str, pack: Dict[str, Any], host: Optional[str] = None) -> str:
             elsewhere = (f" [WIP on {origin}: continue it there or coordinate; do not redo it here]"
                          if origin and host and origin != host else "")
             lines.append(f"  #{h['id']}{by}{elsewhere} {_clip(h['content'])}")
+    if standing:
+        n = len(standing.get("source", {}).get("fact_ids") or [])
+        lines.append(f"- Standing brief #{standing['id']} (summary of {n} repo facts, "
+                     f"{str(standing.get('valid_from', ''))[:10]}): {_clip(standing['content'], MAX_STANDING_CHARS)}")
     if memories:
         lines.append("- Active repo memories (retire outdated ones with memory_forget(id, reason)):")
         lines += [f"  #{m['id']}{stale_tag(m)} {_clip(m['content'])}" for m in memories]
     if stale:
         lines.append("- Not checked for 30+ days. If this session's work touches one, confirm or retire it "
                      "with memory_verify(id, ok, note).")
-        lines += [f"  #{m['id']} [{m['scope']}] {_clip(m['content'])}" for m in stale]
+        lines += [f"  #{m['id']} [{m['scope']}]{anchored_tag(m, cwd)} {_clip(m['content'])}" for m in stale]
 
     if not lines:
         return ""
@@ -148,6 +158,88 @@ def _retire_reason(cwd: str, handoff: Dict[str, Any], state: Dict[str, Any], ref
     if sha and ref and git_baton.landed_in(cwd, sha, ref):
         return git_baton.merged_reason(sha, ref)
     return None
+
+
+ANCHOR_MAX_BYTES = 1_000_000
+ANCHOR_OK_NOTE = "anchor check passed at session start"
+
+
+def _anchors_of(fact: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Validated file anchors from a fact's source.anchors; malformed entries are skipped, never trusted."""
+    source = fact.get("source")
+    raw = source.get("anchors") if isinstance(source, dict) else None
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for anchor in raw[:3]:
+        if not isinstance(anchor, dict) or set(anchor) - {"path", "contains"}:
+            continue
+        path, contains = anchor.get("path"), anchor.get("contains")
+        if not isinstance(path, str) or not path.strip() or len(path) > 500:
+            continue
+        if contains is not None and (not isinstance(contains, str) or not contains or len(contains) > 200):
+            continue
+        out.append({"path": path.strip(), **({"contains": contains} if contains else {})})
+    return out
+
+
+def anchor_verdict(fact: Dict[str, Any], cwd: str) -> Optional[str]:
+    """'ok' when every anchor file exists (and holds its substring), 'moved' when one is gone, else None.
+
+    None means undecidable here (no anchors, unreadable/oversized file) and never causes a verify."""
+    anchors = _anchors_of(fact)
+    if not anchors:
+        return None
+    for anchor in anchors:
+        target = Path(anchor["path"])
+        if not target.is_absolute():
+            target = Path(cwd) / target
+        try:
+            if not target.is_file() or target.stat().st_size > ANCHOR_MAX_BYTES:
+                return None
+            text = target.read_text(errors="replace")
+        except OSError:
+            return None
+        if "contains" in anchor:
+            if anchor["contains"] not in text:
+                return "moved"
+        elif not text.strip():
+            return "moved"
+    return "ok"
+
+
+def anchored_tag(fact: Dict[str, Any], cwd: str) -> str:
+    """Badge for an anchored fact whose anchor moved: ' [anchor moved: <path>]'; '' otherwise."""
+    if anchor_verdict(fact, cwd) != "moved":
+        return ""
+    bad = next((a["path"] for a in _anchors_of(fact)
+                if anchor_verdict({"source": {"anchors": [a]}}, cwd) == "moved"), "")
+    return f" [anchor moved: {bad}]" if bad else ""
+
+
+def verify_anchored(cwd: str, pack: Dict[str, Any], verify: Callable[[int, str], Any],
+                    verdict: Callable[[Dict[str, Any], str], Optional[str]] = anchor_verdict
+                    ) -> Dict[str, Any]:
+    """Stamp every to_verify fact whose anchors still hold; moved anchors stay listed for a human.
+
+    Mirrors retire_clean_batons: an unreachable server keeps the fact in the list rather than
+    silently dropping it."""
+    stale = pack.get("to_verify") or []
+    if not any(_anchors_of(f) for f in stale):
+        return pack
+    kept = []
+    for fact in stale:
+        if verdict(fact, cwd) != "ok":
+            kept.append(fact)
+            continue
+        try:
+            verified = verify(fact["id"], ANCHOR_OK_NOTE)
+        except OSError:
+            kept.append(fact)
+            continue
+        if not (verified.get("verified") if isinstance(verified, dict) else verified):
+            kept.append(fact)
+    return {**pack, "to_verify": kept}
 
 
 def retire_clean_batons(cwd: str, pack: Dict[str, Any], forget: Callable[[int, str], Any]) -> Dict[str, Any]:
@@ -204,11 +296,20 @@ def run(stdin_text: str, env: dict, call: Optional[Api] = None) -> str:
     scope = project_scope(cwd)
     if not scope:
         return ""
+    session_id = payload.get("session_id") or payload.get("conversationId")
+    compacted = payload.get("source") == "compact"
+    if compacted:
+        seen_ids.reset(session_id)  # the summary dropped what was injected, so prompt recall may show it again
     pack = call(url, token, "/api/v1/context-pack", {"scope": scope, "k": PACK_K, "include_global": False})
     scope = pack.get("scope") or scope
     pack = retire_clean_batons(cwd, pack, lambda mid, reason: call(url, token, "/api/v1/forget", {"id": mid, "reason": reason}))
-    text = render(scope, pack, git_baton.this_host())
-    seen_ids.add(payload.get("session_id") or payload.get("conversationId"), seen_ids.ids_in(text))  # so prompt recall does not repeat them
+    pack = verify_anchored(
+        cwd, pack,
+        lambda mid, note: call(url, token, "/api/v1/verify", {"id": mid, "ok": True, "note": note}),
+    )
+    pack = {**pack, "_cwd_anchor_root": cwd}
+    text = render(scope, pack, git_baton.this_host(), handoffs_only=compacted)
+    seen_ids.add(session_id, seen_ids.ids_in(text))  # so prompt recall does not repeat them
     return text
 
 
