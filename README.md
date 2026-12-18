@@ -100,6 +100,17 @@ python standing.py --scope project:x  # one scope
 0 3 * * * cd ~/stacks/memory-core && venv/bin/python standing.py   # nightly cron
 ```
 
+## Handoff triage
+
+Agents often save finished-work notes and settled facts as `handoff`, and the SessionStart brief then pins them as open work in every session. `triage.py` asks the same chat endpoint as `standing.py` (same key, same zero-retention pinning) whether each open handoff still names something to do, check, decide, or watch (`task`) or only records what is true or done (`fact`). When unsure, the model is told to answer `task`. Facts are reclassified in place, keeping their id and history. Each change is logged as a `reclassify` event with the model's reason, so the dashboard's changes list shows it with an Undo button. Confirmed tasks are logged as `triage_checked` and skipped for 7 days (`--force` rechecks them sooner), while git batons (they retire themselves), handoffs younger than two days, and handoffs anyone has ever changed back to `handoff` are never sent, so an Undo sticks. Run it before `standing.py`, so the converted facts feed that night's briefs:
+
+```bash
+python triage.py --dry-run            # ask the model and print verdicts; change nothing
+python triage.py --scope project:x    # one scope
+python triage.py --force              # recheck tasks within the 7-day cooldown
+45 2 * * * cd ~/stacks/memory-core && venv/bin/python triage.py    # nightly cron
+```
+
 ## Stack
 
 Python, FastAPI, MCP Python SDK (Streamable HTTP), SQLite with FTS5, httpx.

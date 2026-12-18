@@ -9,7 +9,7 @@ import logging
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from database import BULK_KINDS, MemoryDatabase, canonical_scope, recall_excluded_kinds, redact_secrets
 
@@ -444,12 +444,37 @@ class LoggedDatabase(MemoryDatabase):
         self._log("verify", ids=[memory_id], detail=detail)
         return ok
 
-    def reclassify(self, memory_id: int, kind: str) -> Optional[Dict[str, Any]]:
+    def reclassify(self, memory_id: int, kind: str, note: str = "") -> Optional[Dict[str, Any]]:
         out = super().reclassify(memory_id, kind)
         if out is not None and out["changed"]:
-            self._log("reclassify", scope=out["scope"], ids=[memory_id],
-                      detail={"from": out["old_kind"], "to": out["kind"]})
+            detail: Dict[str, Any] = {"from": out["old_kind"], "to": out["kind"]}
+            if note:
+                detail["note"] = note[:200]
+            self._log("reclassify", scope=out["scope"], ids=[memory_id], detail=detail)
         return out
+
+    def reclassified_to(self, kind: str) -> Set[int]:
+        """Ids anyone ever changed to `kind`, e.g. a handoff someone restored after triage converted it."""
+        with self._get_conn() as conn:
+            rows = conn.execute("SELECT result_ids FROM events WHERE type = 'reclassify' "
+                                "AND json_extract(detail, '$.to') = ?", (kind,)).fetchall()
+        return {mid for r in rows for mid in json.loads(r["result_ids"] or "[]")}
+
+    def record_triage_checked(self, memory_ids: Sequence[int], scope: Optional[str] = None) -> None:
+        """Record handoffs the triage model confirmed as open tasks so nightly runs can skip them until cooldown."""
+        ids = list(dict.fromkeys(memory_ids))
+        if ids:
+            self._log("triage_checked", scope=scope, ids=ids)
+
+    def recently_triaged(self, days: int, now: Optional[datetime] = None) -> Set[int]:
+        """Ids confirmed as open tasks by triage within the last `days` days."""
+        since = ((now or datetime.now(timezone.utc)) - timedelta(days=days)).isoformat()
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT result_ids FROM events WHERE type = 'triage_checked' AND ts >= ?",
+                (since,),
+            ).fetchall()
+        return {mid for r in rows for mid in json.loads(r["result_ids"] or "[]")}
 
     # ---- analytics -----------------------------------------------------
 

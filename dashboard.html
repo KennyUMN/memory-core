@@ -277,7 +277,7 @@ main { grid-area: main; min-width: 0; max-width: 76rem; padding: var(--sp-6) var
 .t-remember, .t-handoff { color: var(--ochre); }
 .t-forget, .t-retired { color: var(--stamp); }
 .t-held { color: var(--ink-2); }
-.t-other { color: var(--ink-3); }
+.t-other, .t-triage_checked { color: var(--ink-3); }
 
 /* Stacks */
 .controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin-bottom: var(--sp-3); }
@@ -917,7 +917,7 @@ const $ = (id) => document.getElementById(id);
 const SVGNS = "http://www.w3.org/2000/svg";
 const VIEWS = ["ledger", "stacks", "chronicle", "recall", "log", "skills"];
 const TITLES = { ledger: "Ledger", stacks: "Stacks", chronicle: "Chronicle", recall: "Recall", log: "Log", skills: "Skills" };
-const TYPES = { recall: "recall", context_pack: "pack", search_docs: "docs", remember: "remember", verify: "verify", reclassify: "reclassify", forget: "forget", used: "used" };
+const TYPES = { recall: "recall", context_pack: "pack", search_docs: "docs", remember: "remember", verify: "verify", reclassify: "reclassify", triage_checked: "triage", forget: "forget", used: "used" };
 const PAGE = 30, EV_PAGE = 40, LATEST_N = 6, AUTO_MS = 15000, CORPUS_CAP = 6000, ALIKE_MIN = 0.6, ALIKE_MAX_ITEMS = 600;
 
 const store = {
@@ -1415,6 +1415,7 @@ function summary(e) {
   if (e.type === "context_pack") return `Delivered ${fmtN(e.n_results ?? 0)} ${plural(e.n_results, "card", "cards")} for ${e.scope || "global"}`;
   if (e.type === "verify") return `${d.verified ? "Verified" : "Could not verify"} #${(e.result_ids || [])[0] ?? "?"}`;
   if (e.type === "reclassify") return `Reclassified #${(e.result_ids || [])[0] ?? "?"}: ${d.from || "?"} → ${d.to || "?"}`;
+  if (e.type === "triage_checked") return `Confirmed ${fmtN(e.n_results ?? 0)} open ${plural(e.n_results, "task", "tasks")}`;
   if (e.type === "forget") return `Retired #${(e.result_ids || [])[0] ?? "?"}${d.reason ? ": " + d.reason : ""}`;
   if (e.type === "remember") {
     const f = Array.isArray(d.facts) ? d.facts.length : d.facts ?? (e.result_ids || []).length;
@@ -1445,7 +1446,7 @@ function changeRows(ch) {
   for (const r of ch.reclassified || []) {
     const id = (r.ids || [])[0];
     rows.push({ ts: r.ts, kind: "reclassify", text: `#${id}${r.scope ? ` [${r.scope}]` : ""} ${r.from || "?"} → ${r.to || "?"}`,
-      why: r.agent, undoKind: id && r.from ? { id, kind: r.from } : null });
+      why: [r.note, r.agent].filter(Boolean).join(" · "), undoKind: id && r.from ? { id, kind: r.from } : null });
   }
   for (const w of ch.degraded || []) rows.push({ ts: w.end, kind: "degraded", text: `Search ran on keywords alone for ${fmtN(w.recalls)} ${plural(w.recalls, "recall", "recalls")}`, why: `since ${fmtAbs(w.start)}` });
   return rows.sort((a, b) => (a.ts < b.ts ? 1 : -1));
