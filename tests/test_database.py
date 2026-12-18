@@ -714,6 +714,13 @@ def test_open_handoffs_repo_first_recent_and_context_pack_hits(tmp_path):
     assert with_global[0]["scope"] == "project:app"
     assert repo_fact in {r["id"] for r in with_global}
 
+    # Pack memories must carry verified_at so hooks can badge unchecked facts.
+    by_id = {r["id"]: r for r in db.recent("project:app", include_global=False, limit=5)}
+    assert by_id[repo_fact]["verified_at"] is None
+    assert db.verify(repo_fact)
+    by_id = {r["id"]: r for r in db.recent("project:app", include_global=False, limit=5)}
+    assert by_id[repo_fact]["verified_at"] is not None
+
     # Logging a query-less context_pack credits hits and clears never_recalled without skewing confident rate.
     db.log_context_pack(scope="project:app", k=5, ids=[handoff_id, repo_fact], served_chars=60, latency_ms=3.2)
     hits = db.hit_map()
@@ -728,7 +735,7 @@ def test_open_handoffs_repo_first_recent_and_context_pack_hits(tmp_path):
 def test_weak_queries_leave_out_automatic_hook_recalls(tmp_path):
     from usage import current_source
     db = LoggedDatabase(tmp_path / "test_weak_hook.db")
-    for source, query in (("rest", "deliberate gap"), ("hook", "chit-chat prompt")):
+    for source, query in (("rest", "deliberate gap"), ("hook", "chit-chat prompt"), ("eval", "benchmark case")):
         token = current_source.set(source)
         try:
             db._log("recall", scope="project:app", query=query, k=3, top_score=0.1)
@@ -824,3 +831,38 @@ def test_changes_fold_keyword_only_recalls_into_windows(tmp_path):
     windows = db.changes(days=7)["degraded"]
     assert [w["recalls"] for w in windows] == [1, 2]
     assert windows[1]["start"] == stamps[0].isoformat() and windows[1]["end"] == stamps[1].isoformat()
+
+
+def test_reclassify_moves_handoff_to_fact_logs_event_and_guards_bulk_rows(tmp_path):
+    db = LoggedDatabase(tmp_path / "test_reclassify.db")
+    handoff_id = db.remember(["PR #29 added osmdroid map."], [make_embedding(1)],
+                             kind="handoff", scope="project:gearhub", tags=["map"])["saved_ids"][0]
+    skill_id = db.remember(["skill: demo | desc | path: x"], [make_embedding(2)],
+                           kind="skill", scope="skills-archive")["saved_ids"][0]
+
+    assert [h["id"] for h in db.open_handoffs("project:gearhub")] == [handoff_id]
+    out = db.reclassify(handoff_id, "fact")
+    assert out == {"id": handoff_id, "scope": "project:gearhub", "old_kind": "handoff", "kind": "fact", "changed": True}
+    assert db.open_handoffs("project:gearhub") == []
+    detail = db.memory_detail(handoff_id)
+    assert detail["kind"] == "fact" and detail["tags"] == ["map"]
+
+    events = db.events(type_="reclassify")["items"]
+    assert len(events) == 1 and events[0]["result_ids"] == [handoff_id]
+    assert events[0]["detail"] == {"from": "handoff", "to": "fact"}
+    reclassified = db.changes(days=7)["reclassified"]
+    assert len(reclassified) == 1 and reclassified[0]["ids"] == [handoff_id]
+    assert reclassified[0]["from"] == "handoff" and reclassified[0]["to"] == "fact"
+
+    # Reclassifying to the same kind is a no-op and does not log a second event.
+    noop = db.reclassify(handoff_id, "fact")
+    assert noop["changed"] is False and len(db.events(type_="reclassify")["items"]) == 1
+
+    # Retired and missing rows return None; bulk rows and unsupported kinds raise ValueError.
+    db.forget(handoff_id, reason="done")
+    assert db.reclassify(handoff_id, "decision") is None
+    assert db.reclassify(99999, "fact") is None
+    with pytest.raises(ValueError):
+        db.reclassify(skill_id, "fact")
+    with pytest.raises(ValueError):
+        db.reclassify(skill_id, "skill")

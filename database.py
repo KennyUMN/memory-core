@@ -14,9 +14,13 @@ DUPLICATE_THRESHOLD = 0.90
 CONFLICT_THRESHOLD = 0.62
 MAX_CONFLICT_CANDIDATES = 3
 
-# Bulk kinds (indexed skills, doc chunks) drown out facts in recall, delta, and context packs.
-BULK_KINDS = ("skill", "doc_chunk")
+# A per-scope summary written by standing.py from the scope's facts; served only by context packs.
+STANDING_KIND = "standing_answer"
+# Bulk kinds (indexed skills, doc chunks) and derived standing answers stay out of recall, delta,
+# and the facts in context packs, so a summary never competes with or feeds back into its sources.
+BULK_KINDS = ("skill", "doc_chunk", STANDING_KIND)
 HANDOFF_KIND = "handoff"
+RECLASSIFIABLE_KINDS = ("fact", "handoff", "decision", "procedure", "episode", "core")
 # Git batons come from hooks/git_baton.py; these phrases match its retire reasons.
 GIT_BATON_TAG = "auto-git"
 BATON_CLOSED_MARK = "is clean and pushed"
@@ -40,6 +44,32 @@ def recall_excluded_kinds(
 SECONDS_PER_DAY = 86400
 # A memory nobody has saved or verified for this long is offered to agents for re-checking.
 STALE_DAYS = 30
+# File anchors (source.anchors) let the SessionStart hook re-verify a stale fact against the
+# files it describes: each anchor is {path, contains?} with path relative to the repo cwd or absolute.
+MAX_ANCHORS = 3
+MAX_ANCHOR_PATH_CHARS = 500
+MAX_ANCHOR_CONTAINS_CHARS = 200
+
+
+def clean_anchors(raw: Any) -> List[Dict[str, str]]:
+    """Validate source.anchors from a remember call; returns the normalized list ([] when absent)."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > MAX_ANCHORS:
+        raise ValueError(f"anchors must be a list of at most {MAX_ANCHORS} {{path, contains?}} objects")
+    out: List[Dict[str, str]] = []
+    for anchor in raw:
+        if not isinstance(anchor, dict) or set(anchor) - {"path", "contains"}:
+            raise ValueError("each anchor must be an object with path and optional contains")
+        path = anchor.get("path")
+        contains = anchor.get("contains")
+        if not isinstance(path, str) or not path.strip() or len(path.strip()) > MAX_ANCHOR_PATH_CHARS:
+            raise ValueError(f"anchor path must be 1-{MAX_ANCHOR_PATH_CHARS} characters")
+        if contains is not None and (not isinstance(contains, str) or not contains
+                                     or len(contains) > MAX_ANCHOR_CONTAINS_CHARS):
+            raise ValueError(f"anchor contains must be 1-{MAX_ANCHOR_CONTAINS_CHARS} characters")
+        out.append({"path": path.strip(), **({"contains": contains} if contains else {})})
+    return out
 # Reciprocal Rank Fusion. Vector ranks weigh double: on a 36-query eval
 # (eval_recall.py) this raised MRR from 0.878 to 0.897 over equal weights.
 RRF_K = 60
@@ -378,6 +408,9 @@ class MemoryDatabase:
         now = datetime.now(timezone.utc).isoformat()
         clean_tags = redact_data(tags or [])
         clean_source = redact_data(source or {})
+        anchors = clean_anchors(clean_source.pop("anchors", None))
+        if anchors:
+            clean_source["anchors"] = anchors
         tags_str = json.dumps(clean_tags)
         source_str = json.dumps(clean_source)
         saved_ids = []
@@ -669,8 +702,10 @@ class MemoryDatabase:
             conn.execute("UPDATE memories SET valid_to = NULL, retired_reason = NULL WHERE id = ?", (memory_id,))
             return row["retired_reason"] or ""
 
-    def verify(self, memory_id: int) -> bool:
-        """Stamp an active memory as confirmed true now; False if it is missing or retired."""
+    def verify(self, memory_id: int, note: str = "") -> bool:
+        """Stamp an active memory as confirmed true now; False if it is missing or retired.
+        `note` says what rechecked it (the SessionStart hook passes its anchor check); only
+        LoggedDatabase records it, in the verify event."""
         now = datetime.now(timezone.utc).isoformat()
         with self._get_conn() as conn:
             cur = conn.execute(
@@ -679,6 +714,27 @@ class MemoryDatabase:
             )
             return cur.rowcount > 0
 
+    def reclassify(self, memory_id: int, kind: str) -> Optional[Dict[str, Any]]:
+        """Change an active non-bulk memory's kind (e.g. handoff -> fact) without losing its id or history.
+        Returns None if the memory is missing or retired; raises ValueError for unsupported kinds or bulk rows."""
+        target = (kind or "").strip()
+        if target not in RECLASSIFIABLE_KINDS:
+            raise ValueError(f"unsupported kind '{target}'; choose one of {', '.join(RECLASSIFIABLE_KINDS)}")
+        with self._get_conn() as conn:
+            row = conn.execute(
+                "SELECT id, kind, scope FROM memories WHERE id = ? AND valid_to IS NULL",
+                (memory_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            old_kind = row["kind"]
+            if old_kind in BULK_KINDS:
+                raise ValueError(f"cannot reclassify bulk memory #{memory_id} ({old_kind})")
+            changed = old_kind != target
+            if changed:
+                conn.execute("UPDATE memories SET kind = ? WHERE id = ? AND valid_to IS NULL", (target, memory_id))
+            return {"id": memory_id, "scope": row["scope"], "old_kind": old_kind, "kind": target, "changed": changed}
+
     def needs_check(self, scope: Optional[str] = None, limit: int = 3,
                     stale_days: int = STALE_DAYS) -> List[Dict[str, Any]]:
         """Active non-bulk memories not saved or verified for stale_days, longest-unchecked first."""
@@ -686,13 +742,13 @@ class MemoryDatabase:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=stale_days)).isoformat()
         with self._get_conn() as conn:
             rows = conn.execute(
-                f"SELECT id, kind, scope, content, valid_from, verified_at FROM memories "
+                f"SELECT id, kind, scope, content, source, valid_from, verified_at FROM memories "
                 f"WHERE valid_to IS NULL AND kind NOT IN ({','.join('?' * len(BULK_KINDS))}) AND {clause} "
                 f"AND COALESCE(verified_at, valid_from) < ? "
                 f"ORDER BY COALESCE(verified_at, valid_from) ASC LIMIT ?",
                 [*BULK_KINDS, *params, cutoff, limit],
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [{**dict(r), "source": json.loads(r["source"] or "{}")} for r in rows]
 
     def newest_in_scope(self, scope: Optional[str] = None) -> Optional[str]:
         """Time of the newest active non-bulk memory visible from a scope, so callers can tell stale memory from fresh."""
@@ -703,6 +759,30 @@ class MemoryDatabase:
                 f"SELECT MAX(valid_from) FROM memories WHERE valid_to IS NULL AND kind NOT IN ({bulk}) AND {clause}",
                 [*BULK_KINDS, *params],
             ).fetchone()[0]
+
+    def standing_answer(self, scope: str) -> Optional[Dict[str, Any]]:
+        """The active standing answer written for exactly this scope, or None."""
+        with self._get_conn() as conn:
+            row = conn.execute(
+                "SELECT id, content, source, valid_from FROM memories "
+                "WHERE valid_to IS NULL AND kind = ? AND scope = ? ORDER BY id DESC LIMIT 1",
+                (STANDING_KIND, scope),
+            ).fetchone()
+        return {**dict(row), "source": json.loads(row["source"] or "{}")} if row else None
+
+    def standing_inputs(self, scope: str, limit: int) -> List[Dict[str, Any]]:
+        """Settled facts a standing answer is built from: active, this scope only, newest first.
+
+        Bulk kinds, handoffs, episodes, and git batons are transient or derived, so they are left out."""
+        excluded = (*BULK_KINDS, HANDOFF_KIND, "episode")
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                f"SELECT id, kind, content, tags, valid_from FROM memories "
+                f"WHERE valid_to IS NULL AND scope = ? AND kind NOT IN ({','.join('?' * len(excluded))}) "
+                f"AND COALESCE(tags, '') NOT LIKE ? ORDER BY valid_from DESC, id DESC LIMIT ?",
+                (scope, *excluded, f'%"{GIT_BATON_TAG}"%', limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def scope_counts(self) -> Dict[str, int]:
         """Active memories per scope."""
@@ -802,7 +882,7 @@ class MemoryDatabase:
             order_sql, order_params = "valid_from DESC, id DESC", []
         with self._get_conn() as conn:
             rows = conn.execute(
-                f"SELECT id, kind, scope, content, created_by, valid_from FROM memories "
+                f"SELECT id, kind, scope, content, created_by, valid_from, verified_at FROM memories "
                 f"WHERE valid_to IS NULL AND {kind_sql} AND {clause} ORDER BY {order_sql} LIMIT ?",
                 [*kind_params, *params, *order_params, limit],
             ).fetchall()
@@ -879,11 +959,12 @@ class MemoryDatabase:
         with self._get_conn() as conn:
             total = conn.execute("SELECT COUNT(*) FROM memories" + clause, params).fetchone()[0]
             rows = conn.execute(
-                "SELECT id, kind, scope, content, tags, created_by, valid_from, valid_to, verified_at, retired_reason FROM memories"
+                "SELECT id, kind, scope, content, source, tags, created_by, valid_from, valid_to, verified_at, retired_reason FROM memories"
                 + clause + " ORDER BY id DESC LIMIT ? OFFSET ?",
                 params + [limit, offset],
             ).fetchall()
-        items = [{**{k: r[k] for k in r.keys() if k != "tags"}, "tags": json.loads(r["tags"] or "[]")} for r in rows]
+        items = [{**{k: r[k] for k in r.keys() if k not in ("tags", "source")},
+                  "tags": json.loads(r["tags"] or "[]"), "source": json.loads(r["source"] or "{}")} for r in rows]
         return {"total": total, "items": items}
 
     def memory_detail(self, memory_id: int) -> Optional[Dict[str, Any]]:
@@ -899,6 +980,19 @@ class MemoryDatabase:
                 "tags": json.loads(m["tags"] or "[]"),
                 "source": json.loads(m["source"] or "{}")
             }
+
+    def get_many(self, ids: Sequence[int]) -> Dict[str, Any]:
+        """Full rows for the given ids in request order, retired ones included, plus ids not found."""
+        wanted = list(dict.fromkeys(ids))
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT id, kind, scope, content, source, tags, created_by, valid_from, valid_to, verified_at, "
+                f"retired_reason FROM memories WHERE id IN ({','.join('?' * len(wanted))})", wanted
+            ).fetchall() if wanted else []
+        found = {r["id"]: {**dict(r), "tags": json.loads(r["tags"] or "[]"),
+                           "source": json.loads(r["source"] or "{}")} for r in rows}
+        return {"memories": [found[i] for i in wanted if i in found],
+                "missing": [i for i in wanted if i not in found]}
 
     def stats(self, days: int = 30) -> Dict[str, Any]:
         with self._get_conn() as conn:

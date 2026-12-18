@@ -139,6 +139,7 @@ input::placeholder { color: var(--ink-3); }
 .sync[data-state="busy"] i { background: var(--ochre); animation: pulse 800ms var(--ease-in-out) infinite alternate; }
 .sync[data-state="err"] i { background: var(--stamp); }
 .sync[data-state="err"] { color: var(--stamp); }
+.boost-note { font: var(--t-xs)/1 var(--font-mono); color: var(--ink-3); }
 .tools { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 .tools label { display: inline-flex; align-items: center; gap: 6px; font: var(--t-xs) var(--font-mono); color: var(--ink-3); }
 
@@ -272,11 +273,11 @@ main { grid-area: main; min-width: 0; max-width: 76rem; padding: var(--sp-6) var
   font: 600 0.6875rem/1 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; white-space: nowrap;
 }
 .t-recall, .t-context_pack { color: var(--ink-2); }
-.t-search_docs, .t-verify { color: var(--sea); }
+.t-search_docs, .t-verify, .t-reclassify { color: var(--sea); }
 .t-remember, .t-handoff { color: var(--ochre); }
 .t-forget, .t-retired { color: var(--stamp); }
 .t-held { color: var(--ink-2); }
-.t-other { color: var(--ink-3); }
+.t-other, .t-triage_checked { color: var(--ink-3); }
 
 /* Stacks */
 .controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin-bottom: var(--sp-3); }
@@ -653,6 +654,7 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
   <header class="mast">
     <p class="wm" aria-label="memory-core">memory<b>·</b>core</p>
     <span class="sync" id="sync" data-state="idle"><i aria-hidden="true"></i><span id="syncText">not synced</span></span>
+    <span class="boost-note" id="boostNote" hidden></span>
     <div class="tools">
       <label id="rangeWrap">Range
         <select id="days">
@@ -721,6 +723,14 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
           <div class="slot" id="agents"></div>
           <p class="sub-h">Where recalls land</p>
           <div class="slot" id="scopes"></div>
+          <p class="sub-h" id="actedScopeTitle">Acted on, by scope</p>
+          <div class="slot" id="actedScopes"></div>
+          <p class="sub-h" id="actedKindTitle">Acted on, by kind</p>
+          <div class="slot" id="actedKinds"></div>
+          <p class="sub-h" id="actedChannelTitle">Acted on, by channel</p>
+          <div class="slot" id="actedChannels"></div>
+          <p class="sub-h" id="actedRankTitle">Acted on, by rank</p>
+          <div class="slot" id="actedRanks"></div>
           <p class="sub-h" title="closed: the branch became clean and pushed; replaced: a newer baton took over; dismissed: retired by hand">Git batons</p>
           <div class="slot" id="batons"></div>
           <p class="sub-h">Look-alike scopes</p>
@@ -758,9 +768,9 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
       </div>
       <div class="controls">
         <label class="sr" for="fFocus">Focus</label>
-        <select id="fFocus"><option value="">Every card</option><option value="handoff">Open handoffs</option><option value="verify">Unchecked 30+ days</option><option value="dormant">Dormant 14+ days</option><option value="verified">Verified</option></select>
+        <select id="fFocus"><option value="">Every card</option><option value="handoff">Open handoffs</option><option value="verify">Unchecked 30+ days</option><option value="dormant">Dormant 14+ days</option><option value="deadweight">Dead weight: shown, never acted on</option><option value="verified">Verified</option></select>
         <label class="sr" for="fSort">Sort</label>
-        <select id="fSort"><option value="new">Newest first</option><option value="hits">Most returned</option><option value="recent">Recently returned</option><option value="stale">Longest unchecked</option></select>
+        <select id="fSort"><option value="new">Newest first</option><option value="hits">Most returned</option><option value="recent">Recently returned</option><option value="stale">Longest unchecked</option><option value="acted">Acted-on rate</option></select>
         <div class="seg" role="group" aria-label="Layout" id="layoutSeg">
           <button type="button" data-layout="cards" aria-pressed="true">Cards</button>
           <button type="button" data-layout="table" aria-pressed="false">Table</button>
@@ -907,7 +917,7 @@ const $ = (id) => document.getElementById(id);
 const SVGNS = "http://www.w3.org/2000/svg";
 const VIEWS = ["ledger", "stacks", "chronicle", "recall", "log", "skills"];
 const TITLES = { ledger: "Ledger", stacks: "Stacks", chronicle: "Chronicle", recall: "Recall", log: "Log", skills: "Skills" };
-const TYPES = { recall: "recall", context_pack: "pack", search_docs: "docs", remember: "remember", verify: "verify", forget: "forget", used: "used" };
+const TYPES = { recall: "recall", context_pack: "pack", search_docs: "docs", remember: "remember", verify: "verify", reclassify: "reclassify", triage_checked: "triage", forget: "forget", used: "used" };
 const PAGE = 30, EV_PAGE = 40, LATEST_N = 6, AUTO_MS = 15000, CORPUS_CAP = 6000, ALIKE_MIN = 0.6, ALIKE_MAX_ITEMS = 600;
 
 const store = {
@@ -937,7 +947,7 @@ const S = {
 
 // skills-archive holds hundreds of imported SKILL.md cards; views hide it unless asked.
 const BULK_SCOPES = new Set(["skills-archive"]);
-const DAY_MS = 86400e3, STALE_DAYS = 30, DORMANT_DAYS = 14, CORPUS_TTL_MS = 60e3, PLAY_K = 10, SIMILAR_MIN = 0.3, SIMILAR_N = 5;
+const DAY_MS = 86400e3, STALE_DAYS = 30, STALE_HANDOFF_DAYS = 7, DORMANT_DAYS = 14, CORPUS_TTL_MS = 60e3, PLAY_K = 10, SIMILAR_MIN = 0.3, SIMILAR_N = 5;
 
 /* ---------- helpers ---------- */
 
@@ -1029,9 +1039,12 @@ const isBulk = (m) => BULK_SCOPES.has(m.scope);
 const shown = (items) => (S.bulk ? items : items.filter((m) => !isBulk(m)));
 const ageDays = (s) => (Date.now() - toMs(s)) / DAY_MS;
 const isOpenHandoff = (m) => !m.valid_to && m.kind === "handoff";
+const isGitBaton = (m) => (m.tags || []).includes("auto-git");
 const needsVerify = (m) => !m.valid_to && !isBulk(m) && m.kind !== "handoff" && ageDays(m.verified_at || m.valid_from) > STALE_DAYS;
 const isDormant = (m) => !m.valid_to && !isBulk(m) && !m.hits && ageDays(m.valid_from) > DORMANT_DAYS;
-const FOCUS = { handoff: isOpenHandoff, verify: needsVerify, dormant: isDormant, verified: (m) => !m.valid_to && !!m.verified_at };
+const actedRate = (m) => (m.injected ? (m.used || 0) / m.injected : null);
+const isDeadWeight = (m) => !m.valid_to && !isBulk(m) && (m.injected || 0) >= 5 && !(m.used || 0);
+const FOCUS = { handoff: isOpenHandoff, verify: needsVerify, dormant: isDormant, deadweight: isDeadWeight, verified: (m) => !m.valid_to && !!m.verified_at };
 const wordSet = (s) => new Set(String(s).toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) || []);
 function overlap(a, b) {
   let inter = 0;
@@ -1042,6 +1055,10 @@ function overlap(a, b) {
 function kindChip(m) { return h("span", { class: "kind k-" + String(m.kind).replace(/[^\w-]/g, "") }, m.kind); }
 function freshness(m) {
   if (m.valid_to || isBulk(m)) return null;
+  if (m.kind === "handoff") {
+    const d = ageDays(m.valid_from);
+    return d >= STALE_HANDOFF_DAYS ? { cls: "stale", label: `open ${Math.floor(d)}d` } : null;
+  }
   if (m.verified_at) {
     const d = ageDays(m.verified_at);
     return d > STALE_DAYS ? { cls: "stale", label: `checked ${Math.floor(d)}d ago` } : { cls: "ok", label: "verified " + fmtRel(m.verified_at) };
@@ -1050,6 +1067,22 @@ function freshness(m) {
   return d > STALE_DAYS ? { cls: "stale", label: `unchecked ${Math.floor(d)}d` } : { cls: "new", label: "not checked yet" };
 }
 function freshEl(m) { const f = freshness(m); return f ? h("span", { class: "fresh f-" + f.cls }, f.label) : null; }
+function actedEl(m) {
+  if (!m.injected || isBulk(m)) return null;
+  const rate = actedRate(m);
+  const pct = Math.round(rate * 100);
+  const label = `${fmtN(m.used || 0)} of ${fmtN(m.injected)} acted on · ${pct}%`;
+  const cls = "fresh " + (rate >= 0.5 ? "f-ok" : rate >= 0.2 ? "f-new" : "f-stale");
+  return h("span", { class: cls, title: `Injected into sessions ${fmtN(m.injected)} times; the session acted on it ${fmtN(m.used || 0)} times` }, label);
+}
+function anchorLine(m) {
+  const src = m && typeof m.source === "object" ? m.source : null;
+  const anchors = src && Array.isArray(src.anchors) ? src.anchors : [];
+  if (!anchors.length) return null;
+  const shown = anchors.map((a) => a.path + (a.contains ? ` ∋ “${a.contains}”` : "")).join(" · ");
+  return h("p", { class: "fine", style: "margin:0 0 8px" },
+    "Anchored: ", h("code", null, shown), " — the session-start hook rechecks these and auto-verifies while they hold.");
+}
 
 async function fetchCorpus() {
   const items = [];
@@ -1084,7 +1117,7 @@ const LOADERS = {
   async ledger() {
     const [u, st, ev, health, ch] = await Promise.all([api(`/api/v1/usage?days=${S.days}`), api("/api/v1/stats"), api(`/api/v1/events?limit=${TOPO.EVENTS}`), embedderHealth(), api("/api/v1/changes?days=7")]);
     const corpus = await corpusFresh(st);
-    return (first) => { renderLedger(u, st, ev, first); renderChanges(ch); renderAttention(st, u, corpus, health); renderTopo(corpus, ev.items || [], st); };
+    return (first) => { renderLedger(u, st, ev, first); renderChanges(ch); renderAttention(st, u, corpus, health); renderBoostNote(health, u); renderTopo(corpus, ev.items || [], st); };
   },
   async stacks() {
     const corpus = await corpusFresh();
@@ -1173,6 +1206,15 @@ function renderLedger(u, st, ev, first) {
   renderBalance(u);
   barList($("agents"), u.by_agent, "No agent activity in this range.");
   barList($("scopes"), foldScopes(u.by_scope, st.by_scope), "No recalls in this range.");
+  const actedDays = u.acted_days || u.days;
+  $("actedScopeTitle").textContent = `Acted on, by scope · last ${actedDays} days`;
+  $("actedKindTitle").textContent = `Acted on, by kind · last ${actedDays} days`;
+  $("actedChannelTitle").textContent = `Acted on, by channel · last ${actedDays} days`;
+  $("actedRankTitle").textContent = `Acted on, by rank · last ${actedDays} days`;
+  actedList($("actedScopes"), u.acted_by_scope, u.acted_boosted_scopes);
+  actedList($("actedKinds"), u.acted_by_kind);
+  actedList($("actedChannels"), u.acted_by_channel, null, "No session reports with channel detail yet.");
+  actedList($("actedRanks"), u.acted_by_rank, null, "No session reports with rank detail yet.");
   renderBatons(st.batons || {});
   renderMerges(st.scope_merges || []);
   renderLatest((ev.items || []).slice(0, LATEST_N));
@@ -1185,13 +1227,40 @@ async function embedderHealth() {
     return r.ok ? await r.json() : null;
   } catch { return null; }
 }
+
+function renderBoostNote(health, u) {
+  const cache = (health && health.acted_cache) || {};
+  const scopes = cache.boosted_scopes || [];
+  const rates = cache.boosted_rates || {};
+  const br = (u && u.boost_rerank) || {};
+  const note = $("boostNote");
+  if (!scopes.length) { note.hidden = true; note.textContent = ""; return; }
+  const label = scopes.map((s) => rates[s] != null ? `${s} ${Math.round(rates[s] * 100)}%` : s).join(", ");
+  note.hidden = false;
+  const ov = br.promoted ? ` · reranker overwrote ${fmtN(br.overwritten || 0)}/${fmtN(br.promoted)}` : "";
+  note.textContent = `boosted: ${label}${ov}`;
+  let tip = "Scopes whose facts rank higher: 20+ attributed injections at 60%+ acted on (30-day window).";
+  if (br.promoted) tip += ` Cross-encoder overwrote ${fmtN(br.overwritten || 0)} of ${fmtN(br.promoted)} top-k boost promotions across ${fmtN(br.recalls || 0)} recalls.`;
+  const miss = cache.nearest_miss || {};
+  const parts = [];
+  if (miss.injections && miss.injections.scope) parts.push(`${miss.injections.scope} (${miss.injections.detail})`);
+  if (miss.rate && miss.rate.scope) parts.push(`${miss.rate.scope} (${miss.rate.detail})`);
+  if (!parts.length && miss.scope) parts.push(`${miss.scope} (${miss.detail})`);
+  if (parts.length) tip += ` Nearest to qualifying: ${parts.join("; ")}.`;
+  note.title = tip;
+}
 // Recalls that ran on keywords alone score 0 because the embedder was down, not because memory has a gap.
 function gapCount(u) { return Math.max(0, (u.recalls || 0) - (u.confident || 0) - (u.degraded || 0)); }
 
 function renderAttention(st, u, corpus, health) {
   const held = corpus.items.filter((m) => !m.valid_to);
   const handoffs = held.filter((m) => m.kind === "handoff");
-  const batons = handoffs.filter((m) => (m.tags || []).includes("auto-git")).length;
+  const batons = handoffs.filter(isGitBaton).length;
+  const staleManual = handoffs.filter((m) => !isGitBaton(m) && ageDays(m.valid_from) >= STALE_HANDOFF_DAYS).length;
+  const handoffParts = [
+    batons ? `${batons} ${plural(batons, "git baton", "git batons")}` : null,
+    staleManual ? `${staleManual} manual ${STALE_HANDOFF_DAYS}d+` : null,
+  ].filter(Boolean);
   const weak = gapCount(u);
   const down = health && health.status === "degraded";
   const pending = (health && health.pending_embeddings) || 0;
@@ -1202,7 +1271,7 @@ function renderAttention(st, u, corpus, health) {
       down ? `${health.embedder.last_error || "circuit open"}${pending ? `, ${fmtN(pending)} cards unembedded` : ""}`
         : `last ${u.days} days, vector search was off`, () => setView("recall")],
     ["handoff", handoffs.length, plural(handoffs.length, "open handoff", "open handoffs"),
-      batons ? `${batons} ${plural(batons, "is a git baton", "are git batons")}` : "pick up or resolve", () => focusStacks("handoff")],
+      handoffParts.length ? handoffParts.join(" · ") : "pick up, convert to fact, or resolve", () => focusStacks("handoff")],
     ["verify", held.filter(needsVerify).length, "unchecked 30+ days", "verify or retire", () => focusStacks("verify")],
     ["gaps", weak, plural(weak, "weak recall", "weak recalls"), `last ${u.days} days, best match < ${u.confident_sim}`, () => setView("recall")],
     ["dormant", held.filter(isDormant).length, "dormant cards", `never returned, ${DORMANT_DAYS}+ days old`, () => focusStacks("dormant")],
@@ -1289,6 +1358,25 @@ function renderBalance(u) {
   );
 }
 
+function actedList(box, byScope, boostedScopes, emptyText) {
+  const boosted = new Set(boostedScopes || []);
+  const rows = Object.entries(byScope || {})
+    .map(([k, v]) => [k, v.used || 0, v.injected || 0])
+    .filter(([, , inj]) => inj > 0)
+    .sort((a, b) => Number(boosted.has(b[0])) - Number(boosted.has(a[0]))
+      || (b[1] / b[2]) - (a[1] / a[2]) || b[2] - a[2])
+    .slice(0, 5);
+  if (!rows.length) { box.replaceChildren(emptyP(emptyText || "No session reports with scope detail in this range.")); return; }
+  const max = Math.max(1, ...rows.map(([, , inj]) => inj));
+  box.replaceChildren(h("ul", { class: "bars" }, rows.map(([k, usedN, inj]) => {
+    const f = h("span", { class: "fill" });
+    f.style.setProperty("--w", inj / max);
+    const mark = boosted.has(k) ? " boosted" : "";
+    return h("li", null, h("span", { class: "k", title: k }, k), h("span", { class: "track" }, f),
+      h("span", { class: "n" }, `${fmtN(usedN)}/${fmtN(inj)}${mark}`));
+  })));
+}
+
 function barList(box, counts, emptyText) {
   const rows = Object.entries(counts || {}).sort((a, b) => b[1] - a[1]);
   if (!rows.length) { box.replaceChildren(emptyP(emptyText)); return; }
@@ -1326,6 +1414,8 @@ function summary(e) {
   const d = e.detail || {};
   if (e.type === "context_pack") return `Delivered ${fmtN(e.n_results ?? 0)} ${plural(e.n_results, "card", "cards")} for ${e.scope || "global"}`;
   if (e.type === "verify") return `${d.verified ? "Verified" : "Could not verify"} #${(e.result_ids || [])[0] ?? "?"}`;
+  if (e.type === "reclassify") return `Reclassified #${(e.result_ids || [])[0] ?? "?"}: ${d.from || "?"} → ${d.to || "?"}`;
+  if (e.type === "triage_checked") return `Confirmed ${fmtN(e.n_results ?? 0)} open ${plural(e.n_results, "task", "tasks")}`;
   if (e.type === "forget") return `Retired #${(e.result_ids || [])[0] ?? "?"}${d.reason ? ": " + d.reason : ""}`;
   if (e.type === "remember") {
     const f = Array.isArray(d.facts) ? d.facts.length : d.facts ?? (e.result_ids || []).length;
@@ -1353,6 +1443,11 @@ function changeRows(ch) {
   }
   for (const r of ch.restored || []) rows.push({ ts: r.ts, kind: "restored", text: `#${(r.ids || [])[0]} brought back`, why: `was: ${r.was || "retired"} · ${r.agent}` });
   for (const r of ch.merges || []) rows.push({ ts: r.ts, kind: "merged", text: `${r.source} → ${r.scope}`, why: `${fmtN(r.moved)} moved · ${r.agent}` });
+  for (const r of ch.reclassified || []) {
+    const id = (r.ids || [])[0];
+    rows.push({ ts: r.ts, kind: "reclassify", text: `#${id}${r.scope ? ` [${r.scope}]` : ""} ${r.from || "?"} → ${r.to || "?"}`,
+      why: [r.note, r.agent].filter(Boolean).join(" · "), undoKind: id && r.from ? { id, kind: r.from } : null });
+  }
   for (const w of ch.degraded || []) rows.push({ ts: w.end, kind: "degraded", text: `Search ran on keywords alone for ${fmtN(w.recalls)} ${plural(w.recalls, "recall", "recalls")}`, why: `since ${fmtAbs(w.start)}` });
   return rows.sort((a, b) => (a.ts < b.ts ? 1 : -1));
 }
@@ -1362,11 +1457,29 @@ function renderChanges(ch) {
   const rows = changeRows(ch);
   if (!rows.length) { $("changes").replaceChildren(emptyP("Nothing changed without you this week.")); return; }
   const shown = rows.slice(0, CHANGES_SHOWN);
+  const stampKind = (k) => (k === "retired" ? "retired" : k === "degraded" ? "forget" : k === "reclassify" ? "reclassify" : "other");
+  const undoBtn = (r) => {
+    if (r.undo) return h("button", { type: "button", class: "btn small", title: `Bring #${r.undo} back`, onclick: () => restoreMemory(r.undo) }, "Undo");
+    if (r.undoKind) return h("button", { type: "button", class: "btn small", title: `Change #${r.undoKind.id} back to ${r.undoKind.kind}`, onclick: () => reclassifyMemory(r.undoKind.id, r.undoKind.kind) }, "Undo");
+    return h("span");
+  };
   put($("changes"), h("ol", { class: "latest changes" }, shown.map((r) =>
-    h("li", null, stamp(r.kind === "retired" ? "retired" : r.kind === "degraded" ? "forget" : "other", r.kind),
-      h("span", { class: "sum" }, r.text, h("br"), h("span", { class: "why" }, r.why)), timeEl(r.ts),
-      r.undo ? h("button", { type: "button", class: "btn small", title: `Bring #${r.undo} back`, onclick: () => restoreMemory(r.undo) }, "Undo") : h("span")))),
+    h("li", null, stamp(stampKind(r.kind), r.kind),
+      h("span", { class: "sum" }, r.text, h("br"), h("span", { class: "why" }, r.why)), timeEl(r.ts), undoBtn(r)))),
     rows.length > shown.length ? h("p", { class: "fine" }, `and ${fmtN(rows.length - shown.length)} more`) : null);
+}
+
+async function reclassifyMemory(id, kind) {
+  try {
+    await apiSend("POST", `/api/v1/memory/${id}/kind`, { kind });
+    patchCorpus(id, { kind });
+    S.corpusKey = null;
+    if (!$("drawer").hidden && $("drawer").dataset.id === String(id)) await openMemory(id, S.opener);
+    load();
+  } catch (err) {
+    if (err instanceof AuthError) { lock("Token rejected."); return; }
+    alert(`Could not change #${id} back to ${kind}: ${err.message}`);
+  }
 }
 
 async function restoreMemory(id) {
@@ -1827,6 +1940,13 @@ const SORTS = {
   hits: (a, b) => (b.hits || 0) - (a.hits || 0) || b.id - a.id,
   recent: (a, b) => (toMs(b.last_recalled) || 0) - (toMs(a.last_recalled) || 0) || b.id - a.id,
   stale: (a, b) => toMs(a.verified_at || a.valid_from) - toMs(b.verified_at || b.valid_from) || a.id - b.id,
+  acted: (a, b) => {
+    const ra = actedRate(a), rb = actedRate(b);
+    if (ra === null && rb === null) return b.id - a.id;
+    if (ra === null) return 1;
+    if (rb === null) return -1;
+    return rb - ra || (b.injected || 0) - (a.injected || 0) || b.id - a.id;
+  },
 };
 function stackItems(corpus) {
   const words = $("q").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -1892,7 +2012,8 @@ function memRow(m, maxHits) {
     h("td", { class: "mono" }, m.scope, h("small", null, kindChip(m), isOpenHandoff(m) ? " open" : "")),
     h("td", { class: "mono" }, timeEl(m.valid_from), h("small", null, m.created_by)),
     h("td", { class: "mono hits" }, hits ? `${fmtN(hits)}×` : "never", h("span", { class: "track" }, fill),
-      m.last_recalled ? h("small", null, "last ", timeEl(m.last_recalled)) : null),
+      m.last_recalled ? h("small", null, "last ", timeEl(m.last_recalled)) : null,
+      actedEl(m)),
     h("td", { class: "mono" }, m.valid_to ? h("span", null, "retired ", timeEl(m.valid_to)) : freshEl(m) || "—"));
 }
 
@@ -1908,10 +2029,12 @@ function card(m, maxHits) {
       openHandoff ? stamp("handoff", "handoff") : kindChip(m),
       isBulk(m) || $("fScope").value === m.scope ? null : h("span", null, m.scope),
       freshEl(m),
+      actedEl(m),
       h("span", null, "by " + m.created_by),
       h("span", null, "written ", timeEl(m.valid_from)),
       h("span", { class: "heat" }, hits ? `returned ${hits}×` : "never returned"),
       (m.tags || []).map((t) => h("span", null, "#" + t)),
+      openHandoff && !isGitBaton(m) ? h("button", { class: "btn small", type: "button", onclick: (e) => convertToFact(m, e.currentTarget) }, "Convert to fact") : null,
       openHandoff ? h("button", { class: "btn small", type: "button", onclick: () => retireCard(m) }, "Resolve") : null));
   art.style.setProperty("--heat", heatPct(hits, maxHits));
   return art;
@@ -2400,7 +2523,9 @@ function drawerActions(m) {
   const fr = freshness(m);
   return h("div", null,
     h("div", { class: "d-acts" },
-      m.kind === "handoff" ? null : h("button", { class: "btn small go", type: "button", onclick: (e) => verify(e.currentTarget) }, "Still true · verify"),
+      m.kind === "handoff"
+        ? (isGitBaton(m) ? null : h("button", { class: "btn small go", type: "button", onclick: (e) => convertToFact(m, e.currentTarget, (t) => say(t, true)) }, "Convert to fact"))
+        : h("button", { class: "btn small go", type: "button", onclick: (e) => verify(e.currentTarget) }, "Still true · verify"),
       h("button", { class: "btn small", type: "button", onclick: replace }, "Replace text"),
       fr ? h("span", { class: "fresh f-" + fr.cls, style: "align-self:center" }, fr.label) : null),
     box, msg);
@@ -2436,6 +2561,22 @@ function lineage(m) {
   ];
 }
 
+async function convertToFact(m, btn, onError) {
+  if (btn) btn.disabled = true;
+  try {
+    await apiSend("POST", `/api/v1/memory/${m.id}/kind`, { kind: "fact" });
+    patchCorpus(m.id, { kind: "fact" });
+    S.corpusKey = null;
+    if (!$("drawer").hidden && $("drawer").dataset.id === String(m.id)) await openMemory(m.id, S.opener);
+    load();
+  } catch (err) {
+    if (err instanceof AuthError) { lock("Token rejected."); return; }
+    if (btn) btn.disabled = false;
+    if (onError) onError(`Could not convert #${m.id}: ${err.message}`);
+    else alert(`Could not convert #${m.id}: ${err.message}`);
+  }
+}
+
 async function retireCard(m) {
   const isHandoff = m.kind === "handoff";
   const reason = prompt(isHandoff ? `Resolve handoff #${m.id} — optional note:` : `Retire memory #${m.id} — reason:`, isHandoff ? "handoff resolved" : "");
@@ -2459,6 +2600,8 @@ function drawerBody(m) {
     h("li", { class: "done" }, h("b", null, "Written"), h("span", null, fmtAbs(m.valid_from)), h("span", null, "by " + m.created_by)),
     h("li", { class: hits ? "done" : "" }, h("b", null, "Returned"), h("span", null, hits ? `${fmtN(hits)} ${plural(hits, "time", "times")}` : "not yet"),
       hits ? h("span", null, "last ", timeEl(m.last_recalled)) : null),
+    h("li", { class: m.injected ? "done" : "" }, h("b", null, "Acted on"),
+      h("span", null, m.injected ? `${fmtN(m.used || 0)} of ${fmtN(m.injected)} injections · ${Math.round(((m.used || 0) / m.injected) * 100)}%` : "no exposure recorded yet")),
     retired ? h("li", { class: "end" }, h("b", null, "Retired"), h("span", null, fmtAbs(m.valid_to)))
       : h("li", null, h("b", null, "Still held"), h("span", null, "valid since ", timeEl(m.valid_from))));
   const fields = [["kind", m.kind], ["scope", m.scope], ["tags", (m.tags || []).map((t) => "#" + t).join(" ") || "none"],
@@ -2477,6 +2620,7 @@ function drawerBody(m) {
     h("div", { class: "d-state" }, stamp(retired ? "retired" : "held", retired ? "retired" : "held"), h("span", null, `${m.kind} · ${m.scope}`),
       !retired ? h("button", { class: "btn small", type: "button", style: "margin-left:auto", onclick: () => retireCard(m) }, m.kind === "handoff" ? "Resolve handoff" : "Retire card") : null),
     h("blockquote", { class: "d-text" + (retired ? " is-retired" : "") }, m.content),
+    anchorLine(m),
     retired ? null : drawerActions(m),
     life,
     h("dl", { class: "kv" }, fields.filter(([, v]) => v).map(([k, v]) => [h("dt", null, k), h("dd", null, v)])),

@@ -6,14 +6,14 @@ I run it on a home server and use it daily across agents, so a fact one agent le
 
 ## Features
 
-- **MCP server** at `/mcp` with nine tools: `memory_profile`, `memory_recall`, `memory_remember`, `memory_forget`, `memory_verify` (confirm a fact still holds, or retire it), `memory_timeline`, `memory_search_docs`, `memory_delta` (what was added or retired since a time), and `memory_context_pack` (profile, pinned `open_handoffs`, top memories, recent episodes, and up to three facts unchecked for 30+ days under `to_verify`, in one call for session start).
+- **MCP server** at `/mcp` with ten tools: `memory_profile`, `memory_recall`, `memory_remember`, `memory_forget`, `memory_verify` (confirm a fact still holds, or retire it), `memory_timeline`, `memory_search_docs`, `memory_delta` (what was added or retired since a time), `memory_get` (full text by id, for brief lines cut short and marked `[~N tok]`), and `memory_context_pack` (profile, pinned `open_handoffs`, top memories, recent episodes, and up to three facts unchecked for 30+ days under `to_verify`, in one call for session start).
 - **Cross-agent handoffs**: save unfinished follow-ups with `kind="handoff"` and retire them with `memory_forget` (or one click on the dashboard) once resolved; `memory_context_pack` pins active handoffs ahead of general facts.
 - **One spelling per scope**: every read and write lowercases a prefixed scope and folds it into an existing scope with the same name key, so `project:BandarTracker` and `project:bandartracker` both land in `project:bandar-tracker`. The dashboard lists remaining look-alike scopes (`project:bandar` next to `project:bandar-tracker`) with a Merge button backed by `POST /api/v1/scopes/merge`.
 - **Scope hints**: when `recall` or `context_pack` targets a scope that holds no memories of its own, the reply carries `scope_hint` naming look-alike scopes (`project:bandar` → `project:bandar-tracker`), since such a recall otherwise falls back to global without saying so.
 - **Provenance and freshness**: `remember` takes a `source`; `recall` returns each fact's `age_days`, the scope's `newest_in_scope`, and with `include_superseded` the replaced facts and why they were retired.
 - **Skill sources**: GitHub repos of `SKILL.md` files are cloned and indexed as `kind=skill` memories in the `skills-archive` scope, with one-click updates on the dashboard. Bulk kinds (`skill`, `doc_chunk`) stay out of default `memory_recall` unless `kinds` names them or `scope` is `skills-archive`.
 - **REST API** under `/api/v1/*` (remember, recall, context-pack, forget, verify, browse, stats, usage, events) for scripts and non-MCP clients.
-- **Hybrid retrieval**: SQLite FTS5 (BM25) plus dense embeddings (Qwen3-Embedding-0.6B through any OpenAI-compatible endpoint), fused with Reciprocal Rank Fusion and reordered by an optional cross-encoder reranker. If the embedding service is down, recall falls back to BM25 instead of failing. Memories with NULL embeddings remain retrievable via BM25.
+- **Hybrid retrieval**: SQLite FTS5 (BM25) plus dense embeddings (Qwen3-Embedding-0.6B through any OpenAI-compatible endpoint), fused with Reciprocal Rank Fusion and reordered by an optional cross-encoder reranker. The final order blends the two (`relevance + RERANK_RRF_WEIGHT × rrf/top_rrf`, default weight 0.05) so the fused score's acted-scope boost and verified trust bonus break near-ties instead of being discarded, while a clear reranker margin still wins; `rerank_score` itself stays the raw cross-encoder score. The reranker talks to any Jina/Cohere-style `/rerank` endpoint: `RERANK_API_URL` (OpenRouter by default), `RERANK_API_KEY` (falls back to `OPENROUTER_API_KEY`), `RERANK_TIMEOUT` (seconds, default 4) and `RERANK_CANDIDATES` (pool size, default 20). If the embedding service is down, recall falls back to BM25 instead of failing. Memories with NULL embeddings remain retrievable via BM25.
 - **Write hygiene**: near-duplicate detection on `remember` (cosine ≥ 0.90 within a scope, skipped when dedup=True), write-time `conflict_candidates` (cosine 0.62–0.89 within a scope) so agents catch and retire contradicted facts immediately, explicit `supersedes` for replacing old facts (rejected with 409 if the target is missing or already retired), soft-delete with a reason on `forget` (persisted in `retired_reason`), and automatic redaction of API keys, AWS keys, PEM private keys, and tokens before storage.
 - **Resilient embeddings**: nullable embeddings allow saving memories when the embedder is unavailable (tracking pending row IDs for backfill via `missing_embeddings` and `set_embedding`).
 - **Per-agent auth and usage log**: each agent gets its own bearer token; every recall, context pack, remember, verify, and forget is logged with the agent name, so the dashboard shows who uses what.
@@ -28,7 +28,7 @@ Agents only save facts when they call `memory_remember` themselves. `hooks/sessi
 {
   "hooks": {
     "SessionStart": [
-      { "matcher": "startup|clear", "hooks": [ { "type": "command", "command": "python3 /path/to/memory-core/hooks/session_context.py", "timeout": 10 } ] }
+      { "matcher": "startup|clear|compact", "hooks": [ { "type": "command", "command": "python3 /path/to/memory-core/hooks/session_context.py", "timeout": 10 } ] }
     ]
   }
 }
@@ -48,7 +48,7 @@ For Antigravity (`hooks.json`), the same script auto-detects the `SessionStart` 
 
 ## Prompt recall
 
-`hooks/prompt_recall.py` runs on Claude Code's `UserPromptSubmit`, so agents get the facts that match a prompt without deciding to call `memory_recall`. It recalls in the repo scope (global facts included) and injects at most three facts whose cross-encoder `rerank_score` is at least 0.5, falling back to cosine similarity of 0.5 when the reranker is off. Facts already injected earlier in the session are not repeated, and prompts under 20 characters or starting with `/` are skipped. Requests carry `X-Memory-Source: hook`, so these automatic recalls stay out of the dashboard's weak-query list. Like the brief, it prints nothing when nothing matches and always exits 0.
+`hooks/prompt_recall.py` runs on Claude Code's `UserPromptSubmit`, so agents get the facts that match a prompt without deciding to call `memory_recall`. It recalls in the repo scope (global facts included) and injects at most three facts whose cross-encoder `rerank_score` is at least 0.5, falling back to cosine similarity of 0.5 when the reranker is off. Facts already injected earlier in the session are not repeated, and prompts under 20 characters or starting with `/` are skipped. A resume prompt ("lanjut", "continue", "where did we leave off", up to three extra words) injects the repo's open handoffs and its five newest memories, plus the usual recall when the prompt is long enough to search. The SessionStart brief records the ids it shows, so neither hook repeats them. A compaction fires SessionStart with source `compact`: the hook clears the session's record, because the summary dropped what was injected, and re-sends only the open handoffs, so prompt recall brings other facts back when a later prompt matches them. Match `compact` in the SessionStart hook as shown above. Requests carry `X-Memory-Source: hook`, so these automatic recalls stay out of the dashboard's weak-query list. Like the brief, it prints nothing when nothing matches and always exits 0.
 
 ```json
 {
@@ -88,6 +88,29 @@ Claude Code keeps its own auto-memory files in `~/.claude/projects/<folder>/memo
 }
 ```
 
+## Standing answers
+
+`standing.py` writes one short brief per scope from that scope's active facts. It's like Hindsight's mental models, except the LLM runs in a nightly job instead of on every write. Each brief is a `standing_answer` memory. Its `source.fact_ids` lists the facts it was built from, and every bullet cites the ids it rests on. A scope is rewritten only when that id set changes (a fact was added, superseded, or retired), and the new brief supersedes the old one. Handoffs, episodes, git batons, and bulk kinds never feed a brief. Briefs stay out of recall, delta, and the pack's `memories`, and appear only as `standing_answer` in `memory_context_pack`, which the SessionStart brief renders right after open handoffs.
+
+The job calls any OpenAI-compatible chat endpoint (`SYNTH_API_URL`, `SYNTH_MODEL`) and uses `SYNTH_API_KEY`, which falls back to `OPENROUTER_API_KEY`. On OpenRouter every request carries `provider: {zdr: true, data_collection: "deny"}`, so it runs only on endpoints that retain no prompts and fails rather than fall back. With no key it refuses to run. It reads `data/memory.db` directly, so run it on the server host:
+
+```bash
+python standing.py --dry-run          # list the scopes that would be rewritten; no model call
+python standing.py --scope project:x  # one scope
+0 3 * * * cd ~/stacks/memory-core && venv/bin/python standing.py   # nightly cron
+```
+
+## Handoff triage
+
+Agents often save finished-work notes and settled facts as `handoff`, and the SessionStart brief then pins them as open work in every session. `triage.py` asks the same chat endpoint as `standing.py` (same key, same zero-retention pinning) whether each open handoff still names something to do, check, decide, or watch (`task`) or only records what is true or done (`fact`). When unsure, the model is told to answer `task`. Facts are reclassified in place, keeping their id and history. Each change is logged as a `reclassify` event with the model's reason, so the dashboard's changes list shows it with an Undo button. Confirmed tasks are logged as `triage_checked` and skipped for 7 days (`--force` rechecks them sooner), while git batons (they retire themselves), handoffs younger than two days, and handoffs anyone has ever changed back to `handoff` are never sent, so an Undo sticks. Run it before `standing.py`, so the converted facts feed that night's briefs:
+
+```bash
+python triage.py --dry-run            # ask the model and print verdicts; change nothing
+python triage.py --scope project:x    # one scope
+python triage.py --force              # recheck tasks within the 7-day cooldown
+45 2 * * * cd ~/stacks/memory-core && venv/bin/python triage.py    # nightly cron
+```
+
 ## Stack
 
 Python, FastAPI, MCP Python SDK (Streamable HTTP), SQLite with FTS5, httpx.
@@ -123,3 +146,10 @@ python test_memory.py
 ```
 
 The test uses a temporary database and needs a reachable embedding endpoint.
+## Deploy
+
+```bash
+DEPLOY_HOST=user@host make deploy          # DRY_RUN=1 prints the plan, FORCE=1 overrides the drift guard
+```
+
+`make deploy` runs `make check`, then ships the committed `HEAD` (not the working tree) over SSH. It copies only files that differ from production, keeps production's `EMBEDDING_API_URL`, `EMBEDDING_API_KEY`, `RERANK_API_URL` and `RERANK_API_KEY` lines in `config.py`, backs up the replaced files and snapshots the database, restarts the `memory-core` unit, and rolls back if the dashboard does not answer 200 or the new process logs an error. It refuses to overwrite a production file whose content matches no version in git, since that means someone edited it on the server.

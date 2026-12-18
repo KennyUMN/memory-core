@@ -12,6 +12,7 @@ import hashlib
 import re
 import socket
 import subprocess
+import sys
 from typing import Any, Dict, List, Optional
 
 GIT_TIMEOUT = 2.0
@@ -54,8 +55,23 @@ def git_state(cwd: str) -> Dict[str, Any]:
             "unpushed": unpushed}
 
 
+def _macos_local_hostname() -> Optional[str]:
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.run(
+            ["scutil", "--get", "LocalHostName"],
+            capture_output=True, text=True, timeout=GIT_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    name = out.stdout.strip() if out.returncode == 0 else ""
+    return name.replace(":", "-") if name else None
+
+
 def this_host() -> str:
-    return socket.gethostname().split(".")[0]
+    """Stable machine name; prefers macOS LocalHostName so DHCP IP hostnames ('192') do not split batons."""
+    return _macos_local_hostname() or socket.gethostname().split(".")[0]
 
 
 def clean_reason(branch: str) -> str:
@@ -82,6 +98,23 @@ def baton_commit(memory: Dict[str, Any]) -> Optional[str]:
     content = memory.get("content") or ""
     match = TEXT_COMMIT.search(content)
     return match.group(1) if match and UNCOMMITTED_MARK not in content else None
+
+
+def left_behind_commit(cwd: str, memory: Dict[str, Any], state: Dict[str, Any]) -> Optional[str]:
+    """The commit that resolves a baton this checkout wrote on another branch, or None.
+
+    Git carries uncommitted changes across a branch switch, so once this checkout has no uncommitted
+    or stashed changes, the files such a baton listed were committed or dropped. What is left is its
+    branch: the local tip when the branch still exists, else the commit the baton names."""
+    tags = memory.get("tags") or []
+    if state["dirty"] or not same_checkout(memory, state):
+        return None
+    branch = next((t[len("branch:"):] for t in tags if t.startswith("branch:")), None)
+    if branch in (None, state["branch"]) or _git(cwd, "stash", "list"):
+        return None
+    match = TEXT_COMMIT.search(memory.get("content") or "")
+    tip = _git(cwd, "rev-parse", "--verify", "-q", "--short", f"refs/heads/{branch}")
+    return tip or (match.group(1) if match else None)
 
 
 def default_branch_ref(cwd: str) -> Optional[str]:
@@ -114,9 +147,30 @@ def baton_tags(state: Dict[str, Any]) -> List[str]:
     return [BATON_TAG, f"branch:{state['branch']}", f"checkout:{state['checkout']}"]
 
 
+def _checkout_hash(checkout: str) -> str:
+    return checkout.rsplit(":", 1)[-1]
+
+
+def same_checkout(memory: Dict[str, Any], state: Dict[str, Any]) -> bool:
+    """True when a baton belongs to this checkout, including legacy numeric IPv4 host tags (e.g. '192')."""
+    tags = memory.get("tags") or []
+    if BATON_TAG not in tags:
+        return False
+    if f"checkout:{state['checkout']}" in tags:
+        return True
+    want_hash = _checkout_hash(state["checkout"])
+    for tag in tags:
+        if tag.startswith("checkout:") and tag.count(":") == 2:
+            _, host, path_hash = tag.split(":")
+            if host.isdigit() and path_hash == want_hash:
+                return True
+    return False
+
+
 def is_own_baton(memory: Dict[str, Any], state: Dict[str, Any]) -> bool:
     """A baton this checkout wrote for its current branch."""
-    return set(baton_tags(state)) <= set(memory.get("tags") or [])
+    tags = set(memory.get("tags") or [])
+    return BATON_TAG in tags and f"branch:{state['branch']}" in tags and same_checkout(memory, state)
 
 
 def _short(path: str) -> str:

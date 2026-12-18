@@ -59,8 +59,12 @@ def run(stdin_text: str, env: dict, post: Optional[Post] = None, fetch: Optional
         return f"retired {len(old)}" if old else ""
 
     text = git_baton.baton_text(state)
-    if any(m["content"] == text for m in old):
-        return ""
+    matching = [m for m in old if m["content"] == text]
+    if matching:
+        extras = [m for m in old if m["id"] != matching[0]["id"]]
+        for m in extras:
+            post(url, token, "/api/v1/forget", {"id": m["id"], "reason": git_baton.REPLACED_REASON})
+        return f"retired {len(extras)}" if extras else ""
     for m in old:
         post(url, token, "/api/v1/forget", {"id": m["id"], "reason": git_baton.REPLACED_REASON})
     # Batons for other branches share this wording, so near-duplicate skipping must stay off.
@@ -76,15 +80,26 @@ def report_use(stdin_text: str, env: dict, post: Optional[Post] = None) -> str:
     post = post or api
     url, token = env.get("MEMORY_CORE_URL"), env.get("MEMORY_CORE_TOKEN")
     payload = json.loads(stdin_text or "{}")
-    path = payload.get("transcript_path")
+    path = payload.get("transcript_path") or payload.get("transcriptPath")
     if not (url and token and path and Path(path).is_file()):
         return ""
     with open(path, encoding="utf-8", errors="replace") as fh:
-        used, injected = recall_use.used_ids(fh)
+        used, injected, exposures = recall_use.used_with_exposures(fh)
     if not injected:
         return ""
+    sid = payload.get("session_id") or payload.get("conversationId") or ""
+    cap = 2 * MAX_USED_IDS
+    if len(injected) > cap:  # stride-sample: the lowest ids alone would bias attribution to old facts
+        step = len(injected) / cap
+        sampled = sorted(injected[int(i * step)] for i in range(cap))
+    else:
+        sampled = injected
+    sampled_set = set(sampled)
+    sampled_exposures = [e for e in exposures if e["id"] in sampled_set]
     post(url, token, "/api/v1/used", {"ids": used[:MAX_USED_IDS], "injected": len(injected),
-                                      "session_id": str(payload.get("session_id") or "")[:SESSION_ID_CHARS]})
+                                      "session_id": str(sid)[:SESSION_ID_CHARS],
+                                      "injected_ids": sampled,
+                                      "injected_exposures": sampled_exposures})
     return f"used {len(used)} of {len(injected)}"
 
 

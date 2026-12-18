@@ -1,4 +1,4 @@
-"""Cross-encoder reranking of recall candidates through an OpenRouter-compatible /rerank API."""
+"""Cross-encoder reranking of recall candidates through a Jina/Cohere-style /rerank API."""
 import os
 import time
 from typing import Any, Dict, List, Optional
@@ -9,8 +9,9 @@ from config import RERANK_API_KEY, RERANK_API_URL, RERANK_MODEL
 
 RERANK_TIMEOUT = float(os.getenv("RERANK_TIMEOUT", "4.0"))
 # How many fused candidates go to the reranker. On the 36-query eval, 20 and 40
-# scored the same (MRR 0.986), so the smaller, faster request wins.
-RERANK_CANDIDATES = 20
+# scored the same (MRR 0.986), so the smaller, faster request wins. CPU-hosted
+# rerankers take roughly 0.4 s per short document, so they want a smaller pool.
+RERANK_CANDIDATES = int(os.getenv("RERANK_CANDIDATES", "20"))
 # Long skill bodies are cut before sending; the head carries the name and summary.
 RERANK_DOC_CHARS = 1500
 CIRCUIT_BREAKER_FAILURES = 2
