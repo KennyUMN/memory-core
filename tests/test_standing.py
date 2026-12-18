@@ -115,4 +115,12 @@ async def test_context_pack_serves_the_scope_standing_answer(tmp_path, monkeypat
 def test_openrouter_requests_are_pinned_to_zero_retention_endpoints():
     body = standing.chat_body("p", "https://openrouter.ai/api/v1/chat/completions")
     assert body["provider"] == {"zdr": True, "data_collection": "deny", "allow_fallbacks": False}
-    assert "provider" not in standing.chat_body("p", "http://localhost:8000/v1/chat/completions")
+    assert body["reasoning"] == {"enabled": False}
+    local = standing.chat_body("p", "http://localhost:8000/v1/chat/completions")
+    assert "provider" not in local and "reasoning" not in local
+
+
+def test_trim_bullets_drops_partial_last_line_instead_of_chopping_mid_sentence():
+    text = "- First complete bullet [#1]\n- Second complete bullet [#2]\n- Third bullet that runs over the limit [#3]"
+    assert standing.trim_bullets(text, limit=70) == "- First complete bullet [#1]\n- Second complete bullet [#2]"
+    assert standing.trim_bullets("x" * 20, limit=10) == "x" * 10
