@@ -114,5 +114,5 @@ async def test_context_pack_serves_the_scope_standing_answer(tmp_path, monkeypat
 
 def test_openrouter_requests_are_pinned_to_zero_retention_endpoints():
     body = standing.chat_body("p", "https://openrouter.ai/api/v1/chat/completions")
-    assert body["provider"] == {"zdr": True, "data_collection": "deny", "require_parameters": True}
+    assert body["provider"] == {"zdr": True, "data_collection": "deny", "allow_fallbacks": False}
     assert "provider" not in standing.chat_body("p", "http://localhost:8000/v1/chat/completions")

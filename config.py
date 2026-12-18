@@ -27,7 +27,7 @@ SYNTH_API_URL = os.getenv("SYNTH_API_URL", "https://openrouter.ai/api/v1/chat/co
 SYNTH_API_KEY = os.getenv("SYNTH_API_KEY") or os.getenv("OPENROUTER_API_KEY", "")
 SYNTH_MODEL = os.getenv("SYNTH_MODEL", "anthropic/claude-haiku-5.5")
 # OpenRouter routing that only uses zero-data-retention endpoints and fails instead of falling back
-OPENROUTER_ZDR = {"provider": {"zdr": True, "data_collection": "deny", "require_parameters": True}}
+OPENROUTER_ZDR = {"provider": {"zdr": True, "data_collection": "deny", "allow_fallbacks": False}}
 
 # Server Bindings
 HOST = os.getenv("HOST", "0.0.0.0")
