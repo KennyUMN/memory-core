@@ -444,6 +444,13 @@ class LoggedDatabase(MemoryDatabase):
         self._log("verify", ids=[memory_id], detail=detail)
         return ok
 
+    def reclassify(self, memory_id: int, kind: str) -> Optional[Dict[str, Any]]:
+        out = super().reclassify(memory_id, kind)
+        if out is not None and out["changed"]:
+            self._log("reclassify", scope=out["scope"], ids=[memory_id],
+                      detail={"from": out["old_kind"], "to": out["kind"]})
+        return out
+
     # ---- analytics -----------------------------------------------------
 
     def hit_map(self) -> Dict[int, Dict[str, Any]]:
@@ -643,10 +650,10 @@ class LoggedDatabase(MemoryDatabase):
                 for mid in ids:
                     if mid is not None:
                         by[mid] = r["agent"]
-            events = {t: [] for t in ("restore", "merge_scope")}
+            events = {t: [] for t in ("restore", "merge_scope", "reclassify")}
             for r in conn.execute(
                     "SELECT ts, type, agent, scope, result_ids, detail FROM events "
-                    "WHERE type IN ('restore', 'merge_scope') AND ts >= ? ORDER BY id DESC LIMIT ?",
+                    "WHERE type IN ('restore', 'merge_scope', 'reclassify') AND ts >= ? ORDER BY id DESC LIMIT ?",
                     (since, MAX_CHANGES)):
                 events[r["type"]].append({"ts": r["ts"], "agent": r["agent"], "scope": r["scope"],
                                           "ids": json.loads(r["result_ids"]), **json.loads(r["detail"])})
@@ -656,7 +663,8 @@ class LoggedDatabase(MemoryDatabase):
         for m in retired:
             m["by"] = by.get(m["id"])
         return {"days": days, "retired": retired, "restored": events["restore"],
-                "merges": events["merge_scope"], "degraded": _windows(degraded_ts)}
+                "merges": events["merge_scope"], "reclassified": events["reclassify"],
+                "degraded": _windows(degraded_ts)}
 
     def events(self, type_=None, agent=None, limit=50, offset=0) -> Dict[str, Any]:
         where, params = [], []

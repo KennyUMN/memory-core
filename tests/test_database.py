@@ -831,3 +831,38 @@ def test_changes_fold_keyword_only_recalls_into_windows(tmp_path):
     windows = db.changes(days=7)["degraded"]
     assert [w["recalls"] for w in windows] == [1, 2]
     assert windows[1]["start"] == stamps[0].isoformat() and windows[1]["end"] == stamps[1].isoformat()
+
+
+def test_reclassify_moves_handoff_to_fact_logs_event_and_guards_bulk_rows(tmp_path):
+    db = LoggedDatabase(tmp_path / "test_reclassify.db")
+    handoff_id = db.remember(["PR #29 added osmdroid map."], [make_embedding(1)],
+                             kind="handoff", scope="project:gearhub", tags=["map"])["saved_ids"][0]
+    skill_id = db.remember(["skill: demo | desc | path: x"], [make_embedding(2)],
+                           kind="skill", scope="skills-archive")["saved_ids"][0]
+
+    assert [h["id"] for h in db.open_handoffs("project:gearhub")] == [handoff_id]
+    out = db.reclassify(handoff_id, "fact")
+    assert out == {"id": handoff_id, "scope": "project:gearhub", "old_kind": "handoff", "kind": "fact", "changed": True}
+    assert db.open_handoffs("project:gearhub") == []
+    detail = db.memory_detail(handoff_id)
+    assert detail["kind"] == "fact" and detail["tags"] == ["map"]
+
+    events = db.events(type_="reclassify")["items"]
+    assert len(events) == 1 and events[0]["result_ids"] == [handoff_id]
+    assert events[0]["detail"] == {"from": "handoff", "to": "fact"}
+    reclassified = db.changes(days=7)["reclassified"]
+    assert len(reclassified) == 1 and reclassified[0]["ids"] == [handoff_id]
+    assert reclassified[0]["from"] == "handoff" and reclassified[0]["to"] == "fact"
+
+    # Reclassifying to the same kind is a no-op and does not log a second event.
+    noop = db.reclassify(handoff_id, "fact")
+    assert noop["changed"] is False and len(db.events(type_="reclassify")["items"]) == 1
+
+    # Retired and missing rows return None; bulk rows and unsupported kinds raise ValueError.
+    db.forget(handoff_id, reason="done")
+    assert db.reclassify(handoff_id, "decision") is None
+    assert db.reclassify(99999, "fact") is None
+    with pytest.raises(ValueError):
+        db.reclassify(skill_id, "fact")
+    with pytest.raises(ValueError):
+        db.reclassify(skill_id, "skill")

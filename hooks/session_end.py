@@ -59,8 +59,12 @@ def run(stdin_text: str, env: dict, post: Optional[Post] = None, fetch: Optional
         return f"retired {len(old)}" if old else ""
 
     text = git_baton.baton_text(state)
-    if any(m["content"] == text for m in old):
-        return ""
+    matching = [m for m in old if m["content"] == text]
+    if matching:
+        extras = [m for m in old if m["id"] != matching[0]["id"]]
+        for m in extras:
+            post(url, token, "/api/v1/forget", {"id": m["id"], "reason": git_baton.REPLACED_REASON})
+        return f"retired {len(extras)}" if extras else ""
     for m in old:
         post(url, token, "/api/v1/forget", {"id": m["id"], "reason": git_baton.REPLACED_REASON})
     # Batons for other branches share this wording, so near-duplicate skipping must stay off.

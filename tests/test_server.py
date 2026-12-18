@@ -668,3 +668,28 @@ async def test_restore_api_returns_404_for_an_active_memory(tmp_path, monkeypatc
         assert body == {"id": mid, "restored": True, "was": "wrong"}
         changes = (await client.get("/api/v1/changes?days=7", headers=AUTH_HEADER)).json()
     assert changes["retired"] == [] and changes["restored"][0]["ids"] == [mid]
+
+
+async def test_reclassify_api_validates_auth_kind_bulk_and_missing(tmp_path, monkeypatch):
+    from usage import LoggedDatabase
+    real = LoggedDatabase(tmp_path / "reclassify.db")
+    monkeypatch.setattr(server, "db", real)
+    hid = real.remember(["PR #22 added escrow"], [None], kind="handoff", scope="project:gearhub")["saved_ids"][0]
+    sid = real.remember(["skill: x | y | path: z"], [None], kind="skill", scope="skills-archive")["saved_ids"][0]
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        assert (await client.post(f"/api/v1/memory/{hid}/kind", json={"kind": "fact"})).status_code == 401
+        assert (await client.post(f"/api/v1/memory/{hid}/kind", json={"kind": "skill"}, headers=AUTH_HEADER)).status_code == 422
+        assert (await client.post(f"/api/v1/memory/{sid}/kind", json={"kind": "fact"}, headers=AUTH_HEADER)).status_code == 400
+        assert (await client.post("/api/v1/memory/99999/kind", json={"kind": "fact"}, headers=AUTH_HEADER)).status_code == 404
+
+        resp = await client.post(f"/api/v1/memory/{hid}/kind", json={"kind": "fact"}, headers=AUTH_HEADER)
+        assert resp.status_code == 200
+        assert resp.json() == {"id": hid, "scope": "project:gearhub", "old_kind": "handoff", "kind": "fact", "changed": True}
+        assert real.open_handoffs("project:gearhub") == []
+        changes = (await client.get("/api/v1/changes?days=7", headers=AUTH_HEADER)).json()
+        assert changes["reclassified"][0]["ids"] == [hid]
+        assert changes["reclassified"][0]["from"] == "handoff" and changes["reclassified"][0]["to"] == "fact"
+
+        real.forget(hid, reason="done")
+        assert (await client.post(f"/api/v1/memory/{hid}/kind", json={"kind": "decision"}, headers=AUTH_HEADER)).status_code == 404

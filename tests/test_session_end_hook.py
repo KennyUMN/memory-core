@@ -328,3 +328,70 @@ def test_dirty_baton_stays_while_its_branch_has_commits_main_lacks(tmp_path):
     git("checkout", "-q", "main", cwd=repo)
     keep = [own_dirty_baton(repo, sha)]
     assert start.retire_clean_batons(str(repo), baton_pack(*keep), lambda i, r: None)["open_handoffs"] == keep
+
+
+def test_this_host_prefers_macos_local_hostname_over_dhcp_ip(monkeypatch):
+    monkeypatch.setattr(baton.socket, "gethostname", lambda: "192.168.1.60")
+    monkeypatch.setattr(baton.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        baton.subprocess, "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout="Kennys-MacBook-Air\n", stderr=""),
+    )
+    assert baton.this_host() == "Kennys-MacBook-Air"
+
+    monkeypatch.setattr(
+        baton.subprocess, "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, stdout="", stderr=""),
+    )
+    assert baton.this_host() == "192"
+
+    monkeypatch.setattr(baton.sys, "platform", "linux")
+    monkeypatch.setattr(baton.socket, "gethostname", lambda: "homeserver.local")
+    assert baton.this_host() == "homeserver"
+
+
+def test_legacy_numeric_host_baton_for_same_checkout_is_retired_and_deduped(tmp_path):
+    repo = pushed_repo(tmp_path)
+    state = baton.git_state(str(repo))
+    path_hash = state["checkout"].rsplit(":", 1)[1]
+    legacy = {"id": 41, "scope": "project:demo", "content": "A session on 192 ended on branch main.",
+              "tags": ["auto-git", "branch:main", f"checkout:192:{path_hash}"]}
+    same_path_other_host = {"id": 42, "scope": "project:demo", "content": "A session on laptop ended on branch main.",
+                            "tags": ["auto-git", "branch:main", f"checkout:laptop:{path_hash}"]}
+    other = {"id": 43, "scope": "project:demo", "content": "A session on laptop ended on branch main.",
+             "tags": OTHER_CHECKOUT}
+
+    # Clean branch retires the legacy IP-host baton for this checkout, never another named host's baton.
+    clean = FakeServer([legacy, same_path_other_host, other])
+    assert run_end(repo, clean) == "retired 1"
+    assert clean.posts == [("/api/v1/forget", {"id": 41, "reason": "branch main is clean and pushed"})]
+
+    forgot = []
+    kept = start.retire_clean_batons(str(repo), baton_pack(legacy, same_path_other_host, other),
+                                     lambda i, r: forgot.append(i))
+    assert forgot == [41] and kept["open_handoffs"] == [same_path_other_host, other]
+
+    # Dirty branch with an already-current baton plus a stale numeric-host duplicate retires only the duplicate.
+    (repo / "a.py").write_text("x = 2\n")
+    dirty_state = baton.git_state(str(repo))
+    current = {"id": 44, "scope": "project:demo", "content": baton.baton_text(dirty_state),
+               "tags": baton.baton_tags(dirty_state)}
+    dedup = FakeServer([current, legacy, same_path_other_host])
+    assert run_end(repo, dedup) == "retired 1"
+    assert dedup.posts == [("/api/v1/forget", {"id": 41, "reason": baton.REPLACED_REASON})]
+
+
+def test_legacy_numeric_host_dirty_baton_retires_once_its_branch_lands(tmp_path):
+    repo = pushed_repo(tmp_path)
+    sha = feature_commit_merged(repo)
+    path_hash = baton.git_state(str(repo))["checkout"].rsplit(":", 1)[1]
+    legacy_dirty = {
+        "id": 51, "scope": "project:demo",
+        "content": f"A session on 192 ended on branch feat/x at {sha} with 1 uncommitted file(s) (b.py).",
+        "tags": ["auto-git", "branch:feat/x", f"checkout:192:{path_hash}"],
+    }
+    forgot = []
+    pack = start.retire_clean_batons(str(repo), baton_pack(legacy_dirty, NOTE),
+                                     lambda i, r: forgot.append((i, r)))
+    assert forgot == [(51, f"commit {sha} is merged into origin/main")]
+    assert pack["open_handoffs"] == [NOTE]

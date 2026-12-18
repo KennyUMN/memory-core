@@ -273,7 +273,7 @@ main { grid-area: main; min-width: 0; max-width: 76rem; padding: var(--sp-6) var
   font: 600 0.6875rem/1 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; white-space: nowrap;
 }
 .t-recall, .t-context_pack { color: var(--ink-2); }
-.t-search_docs, .t-verify { color: var(--sea); }
+.t-search_docs, .t-verify, .t-reclassify { color: var(--sea); }
 .t-remember, .t-handoff { color: var(--ochre); }
 .t-forget, .t-retired { color: var(--stamp); }
 .t-held { color: var(--ink-2); }
@@ -917,7 +917,7 @@ const $ = (id) => document.getElementById(id);
 const SVGNS = "http://www.w3.org/2000/svg";
 const VIEWS = ["ledger", "stacks", "chronicle", "recall", "log", "skills"];
 const TITLES = { ledger: "Ledger", stacks: "Stacks", chronicle: "Chronicle", recall: "Recall", log: "Log", skills: "Skills" };
-const TYPES = { recall: "recall", context_pack: "pack", search_docs: "docs", remember: "remember", verify: "verify", forget: "forget", used: "used" };
+const TYPES = { recall: "recall", context_pack: "pack", search_docs: "docs", remember: "remember", verify: "verify", reclassify: "reclassify", forget: "forget", used: "used" };
 const PAGE = 30, EV_PAGE = 40, LATEST_N = 6, AUTO_MS = 15000, CORPUS_CAP = 6000, ALIKE_MIN = 0.6, ALIKE_MAX_ITEMS = 600;
 
 const store = {
@@ -947,7 +947,7 @@ const S = {
 
 // skills-archive holds hundreds of imported SKILL.md cards; views hide it unless asked.
 const BULK_SCOPES = new Set(["skills-archive"]);
-const DAY_MS = 86400e3, STALE_DAYS = 30, DORMANT_DAYS = 14, CORPUS_TTL_MS = 60e3, PLAY_K = 10, SIMILAR_MIN = 0.3, SIMILAR_N = 5;
+const DAY_MS = 86400e3, STALE_DAYS = 30, STALE_HANDOFF_DAYS = 7, DORMANT_DAYS = 14, CORPUS_TTL_MS = 60e3, PLAY_K = 10, SIMILAR_MIN = 0.3, SIMILAR_N = 5;
 
 /* ---------- helpers ---------- */
 
@@ -1039,6 +1039,7 @@ const isBulk = (m) => BULK_SCOPES.has(m.scope);
 const shown = (items) => (S.bulk ? items : items.filter((m) => !isBulk(m)));
 const ageDays = (s) => (Date.now() - toMs(s)) / DAY_MS;
 const isOpenHandoff = (m) => !m.valid_to && m.kind === "handoff";
+const isGitBaton = (m) => (m.tags || []).includes("auto-git");
 const needsVerify = (m) => !m.valid_to && !isBulk(m) && m.kind !== "handoff" && ageDays(m.verified_at || m.valid_from) > STALE_DAYS;
 const isDormant = (m) => !m.valid_to && !isBulk(m) && !m.hits && ageDays(m.valid_from) > DORMANT_DAYS;
 const actedRate = (m) => (m.injected ? (m.used || 0) / m.injected : null);
@@ -1054,6 +1055,10 @@ function overlap(a, b) {
 function kindChip(m) { return h("span", { class: "kind k-" + String(m.kind).replace(/[^\w-]/g, "") }, m.kind); }
 function freshness(m) {
   if (m.valid_to || isBulk(m)) return null;
+  if (m.kind === "handoff") {
+    const d = ageDays(m.valid_from);
+    return d >= STALE_HANDOFF_DAYS ? { cls: "stale", label: `open ${Math.floor(d)}d` } : null;
+  }
   if (m.verified_at) {
     const d = ageDays(m.verified_at);
     return d > STALE_DAYS ? { cls: "stale", label: `checked ${Math.floor(d)}d ago` } : { cls: "ok", label: "verified " + fmtRel(m.verified_at) };
@@ -1250,7 +1255,12 @@ function gapCount(u) { return Math.max(0, (u.recalls || 0) - (u.confident || 0) 
 function renderAttention(st, u, corpus, health) {
   const held = corpus.items.filter((m) => !m.valid_to);
   const handoffs = held.filter((m) => m.kind === "handoff");
-  const batons = handoffs.filter((m) => (m.tags || []).includes("auto-git")).length;
+  const batons = handoffs.filter(isGitBaton).length;
+  const staleManual = handoffs.filter((m) => !isGitBaton(m) && ageDays(m.valid_from) >= STALE_HANDOFF_DAYS).length;
+  const handoffParts = [
+    batons ? `${batons} ${plural(batons, "git baton", "git batons")}` : null,
+    staleManual ? `${staleManual} manual ${STALE_HANDOFF_DAYS}d+` : null,
+  ].filter(Boolean);
   const weak = gapCount(u);
   const down = health && health.status === "degraded";
   const pending = (health && health.pending_embeddings) || 0;
@@ -1261,7 +1271,7 @@ function renderAttention(st, u, corpus, health) {
       down ? `${health.embedder.last_error || "circuit open"}${pending ? `, ${fmtN(pending)} cards unembedded` : ""}`
         : `last ${u.days} days, vector search was off`, () => setView("recall")],
     ["handoff", handoffs.length, plural(handoffs.length, "open handoff", "open handoffs"),
-      batons ? `${batons} ${plural(batons, "is a git baton", "are git batons")}` : "pick up or resolve", () => focusStacks("handoff")],
+      handoffParts.length ? handoffParts.join(" · ") : "pick up, convert to fact, or resolve", () => focusStacks("handoff")],
     ["verify", held.filter(needsVerify).length, "unchecked 30+ days", "verify or retire", () => focusStacks("verify")],
     ["gaps", weak, plural(weak, "weak recall", "weak recalls"), `last ${u.days} days, best match < ${u.confident_sim}`, () => setView("recall")],
     ["dormant", held.filter(isDormant).length, "dormant cards", `never returned, ${DORMANT_DAYS}+ days old`, () => focusStacks("dormant")],
@@ -1404,6 +1414,7 @@ function summary(e) {
   const d = e.detail || {};
   if (e.type === "context_pack") return `Delivered ${fmtN(e.n_results ?? 0)} ${plural(e.n_results, "card", "cards")} for ${e.scope || "global"}`;
   if (e.type === "verify") return `${d.verified ? "Verified" : "Could not verify"} #${(e.result_ids || [])[0] ?? "?"}`;
+  if (e.type === "reclassify") return `Reclassified #${(e.result_ids || [])[0] ?? "?"}: ${d.from || "?"} → ${d.to || "?"}`;
   if (e.type === "forget") return `Retired #${(e.result_ids || [])[0] ?? "?"}${d.reason ? ": " + d.reason : ""}`;
   if (e.type === "remember") {
     const f = Array.isArray(d.facts) ? d.facts.length : d.facts ?? (e.result_ids || []).length;
@@ -1431,6 +1442,11 @@ function changeRows(ch) {
   }
   for (const r of ch.restored || []) rows.push({ ts: r.ts, kind: "restored", text: `#${(r.ids || [])[0]} brought back`, why: `was: ${r.was || "retired"} · ${r.agent}` });
   for (const r of ch.merges || []) rows.push({ ts: r.ts, kind: "merged", text: `${r.source} → ${r.scope}`, why: `${fmtN(r.moved)} moved · ${r.agent}` });
+  for (const r of ch.reclassified || []) {
+    const id = (r.ids || [])[0];
+    rows.push({ ts: r.ts, kind: "reclassify", text: `#${id}${r.scope ? ` [${r.scope}]` : ""} ${r.from || "?"} → ${r.to || "?"}`,
+      why: r.agent, undoKind: id && r.from ? { id, kind: r.from } : null });
+  }
   for (const w of ch.degraded || []) rows.push({ ts: w.end, kind: "degraded", text: `Search ran on keywords alone for ${fmtN(w.recalls)} ${plural(w.recalls, "recall", "recalls")}`, why: `since ${fmtAbs(w.start)}` });
   return rows.sort((a, b) => (a.ts < b.ts ? 1 : -1));
 }
@@ -1440,11 +1456,29 @@ function renderChanges(ch) {
   const rows = changeRows(ch);
   if (!rows.length) { $("changes").replaceChildren(emptyP("Nothing changed without you this week.")); return; }
   const shown = rows.slice(0, CHANGES_SHOWN);
+  const stampKind = (k) => (k === "retired" ? "retired" : k === "degraded" ? "forget" : k === "reclassify" ? "reclassify" : "other");
+  const undoBtn = (r) => {
+    if (r.undo) return h("button", { type: "button", class: "btn small", title: `Bring #${r.undo} back`, onclick: () => restoreMemory(r.undo) }, "Undo");
+    if (r.undoKind) return h("button", { type: "button", class: "btn small", title: `Change #${r.undoKind.id} back to ${r.undoKind.kind}`, onclick: () => reclassifyMemory(r.undoKind.id, r.undoKind.kind) }, "Undo");
+    return h("span");
+  };
   put($("changes"), h("ol", { class: "latest changes" }, shown.map((r) =>
-    h("li", null, stamp(r.kind === "retired" ? "retired" : r.kind === "degraded" ? "forget" : "other", r.kind),
-      h("span", { class: "sum" }, r.text, h("br"), h("span", { class: "why" }, r.why)), timeEl(r.ts),
-      r.undo ? h("button", { type: "button", class: "btn small", title: `Bring #${r.undo} back`, onclick: () => restoreMemory(r.undo) }, "Undo") : h("span")))),
+    h("li", null, stamp(stampKind(r.kind), r.kind),
+      h("span", { class: "sum" }, r.text, h("br"), h("span", { class: "why" }, r.why)), timeEl(r.ts), undoBtn(r)))),
     rows.length > shown.length ? h("p", { class: "fine" }, `and ${fmtN(rows.length - shown.length)} more`) : null);
+}
+
+async function reclassifyMemory(id, kind) {
+  try {
+    await apiSend("POST", `/api/v1/memory/${id}/kind`, { kind });
+    patchCorpus(id, { kind });
+    S.corpusKey = null;
+    if (!$("drawer").hidden && $("drawer").dataset.id === String(id)) await openMemory(id, S.opener);
+    load();
+  } catch (err) {
+    if (err instanceof AuthError) { lock("Token rejected."); return; }
+    alert(`Could not change #${id} back to ${kind}: ${err.message}`);
+  }
 }
 
 async function restoreMemory(id) {
@@ -1999,6 +2033,7 @@ function card(m, maxHits) {
       h("span", null, "written ", timeEl(m.valid_from)),
       h("span", { class: "heat" }, hits ? `returned ${hits}×` : "never returned"),
       (m.tags || []).map((t) => h("span", null, "#" + t)),
+      openHandoff && !isGitBaton(m) ? h("button", { class: "btn small", type: "button", onclick: (e) => convertToFact(m, e.currentTarget) }, "Convert to fact") : null,
       openHandoff ? h("button", { class: "btn small", type: "button", onclick: () => retireCard(m) }, "Resolve") : null));
   art.style.setProperty("--heat", heatPct(hits, maxHits));
   return art;
@@ -2487,7 +2522,9 @@ function drawerActions(m) {
   const fr = freshness(m);
   return h("div", null,
     h("div", { class: "d-acts" },
-      m.kind === "handoff" ? null : h("button", { class: "btn small go", type: "button", onclick: (e) => verify(e.currentTarget) }, "Still true · verify"),
+      m.kind === "handoff"
+        ? (isGitBaton(m) ? null : h("button", { class: "btn small go", type: "button", onclick: (e) => convertToFact(m, e.currentTarget, (t) => say(t, true)) }, "Convert to fact"))
+        : h("button", { class: "btn small go", type: "button", onclick: (e) => verify(e.currentTarget) }, "Still true · verify"),
       h("button", { class: "btn small", type: "button", onclick: replace }, "Replace text"),
       fr ? h("span", { class: "fresh f-" + fr.cls, style: "align-self:center" }, fr.label) : null),
     box, msg);
@@ -2521,6 +2558,22 @@ function lineage(m) {
     h("p", { class: "fine", style: "margin:0 0 8px" }, "Replacements, and held cards in this scope that share many words. Check those for duplicates or contradictions."),
     h("ul", { class: "lineage" }, rows.map(([rel, id]) => link(rel, id)), similar.map((p) => link("similar", p.x.id, `${Math.round(p.s * 100)}% words shared`))),
   ];
+}
+
+async function convertToFact(m, btn, onError) {
+  if (btn) btn.disabled = true;
+  try {
+    await apiSend("POST", `/api/v1/memory/${m.id}/kind`, { kind: "fact" });
+    patchCorpus(m.id, { kind: "fact" });
+    S.corpusKey = null;
+    if (!$("drawer").hidden && $("drawer").dataset.id === String(m.id)) await openMemory(m.id, S.opener);
+    load();
+  } catch (err) {
+    if (err instanceof AuthError) { lock("Token rejected."); return; }
+    if (btn) btn.disabled = false;
+    if (onError) onError(`Could not convert #${m.id}: ${err.message}`);
+    else alert(`Could not convert #${m.id}: ${err.message}`);
+  }
 }
 
 async function retireCard(m) {

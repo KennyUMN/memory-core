@@ -291,3 +291,62 @@ def test_anchored_tag_names_the_anchor_that_moved(tmp_path):
     fact = {"id": 1, "source": {"anchors": [{"path": "config.py", "contains": "8420"},
                                             {"path": "server.py", "contains": "gone"}]}}
     assert hook.anchored_tag(fact, str(tmp_path)) == " [anchor moved: server.py]"
+
+
+def test_many_handoffs_do_not_starve_standing_brief_memories_or_to_verify():
+    long = "word " * 60
+    handoffs = [{"id": 100 + i, "scope": SCOPE, "created_by": "claude-macbook",
+                 "content": f"OPEN {i}: {long}"} for i in range(10)]
+    memories = [{"id": 50 + i, "scope": SCOPE, "content": f"Memory {i}: {long}"} for i in range(5)]
+    stale = [{"id": 10 + i, "scope": SCOPE, "content": f"Stale {i}: {long}"} for i in range(3)]
+    standing = {"id": 300, "content": "- Brief: " + long * 3, "valid_from": "2026-12-09", "source": {"fact_ids": [1, 2]}}
+
+    text = hook.render(SCOPE, pack(open_handoffs=handoffs, memories=memories, to_verify=stale, standing_answer=standing))
+
+    assert len(text) <= hook.MAX_CONTEXT_CHARS
+    for expected in ("#100", "#101", "#102", "#300", "#50", "#10"):
+        assert expected in text
+    assert "#103" not in text
+    assert "(+7 more open handoffs; call memory_context_pack for the rest)" in text
+    fact_lines = [line for line in text.splitlines() if line.lstrip().startswith("#") or line.startswith("- Standing brief")]
+    assert fact_lines and all(line.endswith("tok]") for line in fact_lines)
+
+
+def test_compact_mode_fills_budget_with_complete_handoff_lines():
+    long = "word " * 60
+    handoffs = [{"id": 200 + i, "scope": SCOPE, "content": f"OPEN {i}: {long}"} for i in range(15)]
+
+    text = hook.render(SCOPE, pack(open_handoffs=handoffs), handoffs_only=True)
+
+    assert len(text) <= hook.MAX_CONTEXT_CHARS
+    shown_lines = [line for line in text.splitlines() if line.lstrip().startswith("#")]
+    assert len(shown_lines) > hook.MAX_HANDOFFS_SHOWN
+    assert all(line.endswith("tok]") for line in shown_lines)
+    extra = len(handoffs) - len(shown_lines)
+    assert f"(+{extra} more open handoff" in text
+
+
+def test_clip_hint_is_omitted_when_only_omitted_handoffs_were_long():
+    handoffs = [{"id": 100 + i, "scope": SCOPE, "content": f"Short {i}."} for i in range(3)]
+    handoffs += [{"id": 103 + i, "scope": SCOPE, "content": "x" * 500} for i in range(2)]
+    memories = [{"id": 50, "scope": SCOPE, "content": "Short memory."}]
+
+    text = hook.render(SCOPE, pack(open_handoffs=handoffs, memories=memories))
+
+    assert hook.CLIP_HINT not in text
+    assert "(+2 more open handoffs; call memory_context_pack for the rest)" in text
+
+
+def test_render_badges_stale_manual_handoffs_but_not_fresh_or_git_batons():
+    old = (datetime.now(timezone.utc) - timedelta(days=19)).isoformat()
+    fresh = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()
+    handoffs = [
+        {"id": 1, "scope": SCOPE, "content": "Old manual note.", "valid_from": old, "tags": []},
+        {"id": 2, "scope": SCOPE, "content": "Fresh manual note.", "valid_from": fresh, "tags": []},
+        {"id": 3, "scope": SCOPE, "content": "Old git baton.", "valid_from": old,
+         "tags": ["auto-git", "branch:main", "checkout:mac:1234abcd"]},
+    ]
+    text = hook.render(SCOPE, pack(open_handoffs=handoffs), host="mac")
+    assert "#1 [open 19d] Old manual note." in text
+    assert "[open" not in text.split("#2")[1].split("\n")[0]
+    assert "[open" not in text.split("#3")[1].split("\n")[0]

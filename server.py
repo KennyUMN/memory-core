@@ -371,10 +371,12 @@ async def memory_remember(
     """Remember one or more atomic, standalone facts, handoffs, or procedures.
     Duplicates at similarity >= 0.90 in the same scope are skipped (not inserted) and reported. Redacts secrets automatically.
     Returns conflict_candidates when active memories in the same scope score 0.62-0.89 similarity so outdated facts can be retired.
+    Use kind='handoff' only for unfinished follow-ups that still need action; store merged PR summaries, settled decisions,
+    and gotchas as 'fact', 'decision', or 'procedure'.
 
     Args:
         facts: List of short standalone sentences (one fact per string)
-        kind: Kind of memory ('fact', 'handoff', 'procedure', 'episode', 'core')
+        kind: Kind of memory ('fact', 'decision', 'procedure', 'episode', 'core', or 'handoff' for unfinished follow-ups only)
         scope: Context scope ('global', 'project:<name>', etc.)
         supersedes: Optional ID of an older fact being replaced
         tags: Optional category tags
@@ -596,6 +598,9 @@ class VerifyRequest(BaseModel):
     ok: bool = True
     note: Annotated[str, StringConstraints(max_length=MAX_SOURCE_CHARS)] = ""
 
+class ReclassifyRequest(BaseModel):
+    kind: Literal["fact", "handoff", "decision", "procedure", "episode", "core"]
+
 class SkillSourceRequest(BaseModel):
     url: Annotated[str, StringConstraints(max_length=300)]
 
@@ -781,6 +786,17 @@ def merge_scopes_api(req: ScopeMergeRequest, agent: str = Depends(verify_token))
 @app.post("/api/v1/verify")
 def verify_api(req: VerifyRequest, agent: str = Depends(verify_token)):
     return verify_memory(req.id, req.ok, req.note)
+
+
+@app.post("/api/v1/memory/{memory_id}/kind")
+def reclassify_api(memory_id: int, req: ReclassifyRequest, agent: str = Depends(verify_token)):
+    try:
+        out = db.reclassify(memory_id, req.kind)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if out is None:
+        raise HTTPException(status_code=404, detail=f"memory #{memory_id} is missing or retired")
+    return out
 
 @app.get("/api/v1/browse")
 def browse_api(scope: Optional[str] = None, kind: Optional[str] = None, state: str = "active",

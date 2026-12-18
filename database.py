@@ -20,6 +20,7 @@ STANDING_KIND = "standing_answer"
 # and the facts in context packs, so a summary never competes with or feeds back into its sources.
 BULK_KINDS = ("skill", "doc_chunk", STANDING_KIND)
 HANDOFF_KIND = "handoff"
+RECLASSIFIABLE_KINDS = ("fact", "handoff", "decision", "procedure", "episode", "core")
 # Git batons come from hooks/git_baton.py; these phrases match its retire reasons.
 GIT_BATON_TAG = "auto-git"
 BATON_CLOSED_MARK = "is clean and pushed"
@@ -712,6 +713,27 @@ class MemoryDatabase:
                 (now, memory_id)
             )
             return cur.rowcount > 0
+
+    def reclassify(self, memory_id: int, kind: str) -> Optional[Dict[str, Any]]:
+        """Change an active non-bulk memory's kind (e.g. handoff -> fact) without losing its id or history.
+        Returns None if the memory is missing or retired; raises ValueError for unsupported kinds or bulk rows."""
+        target = (kind or "").strip()
+        if target not in RECLASSIFIABLE_KINDS:
+            raise ValueError(f"unsupported kind '{target}'; choose one of {', '.join(RECLASSIFIABLE_KINDS)}")
+        with self._get_conn() as conn:
+            row = conn.execute(
+                "SELECT id, kind, scope FROM memories WHERE id = ? AND valid_to IS NULL",
+                (memory_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            old_kind = row["kind"]
+            if old_kind in BULK_KINDS:
+                raise ValueError(f"cannot reclassify bulk memory #{memory_id} ({old_kind})")
+            changed = old_kind != target
+            if changed:
+                conn.execute("UPDATE memories SET kind = ? WHERE id = ? AND valid_to IS NULL", (target, memory_id))
+            return {"id": memory_id, "scope": row["scope"], "old_kind": old_kind, "kind": target, "changed": changed}
 
     def needs_check(self, scope: Optional[str] = None, limit: int = 3,
                     stale_days: int = STALE_DAYS) -> List[Dict[str, Any]]:
