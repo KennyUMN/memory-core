@@ -792,10 +792,30 @@ class MemoryDatabase:
                 conn.execute("UPDATE memories SET kind = ? WHERE id = ? AND valid_to IS NULL", (target, memory_id))
             return {"id": memory_id, "scope": row["scope"], "old_kind": old_kind, "kind": target, "changed": changed}
 
+    def attach_closes_when(self, memory_id: int, conditions: Any) -> Optional[Dict[str, Any]]:
+        """Set the close conditions of an open handoff in place, keeping its id and age.
+        Returns None if it is missing or retired; raises ValueError for bad conditions or another kind."""
+        cleaned = clean_closes_when(conditions)
+        if not cleaned:
+            raise ValueError("closes_when needs at least one condition")
+        with self._get_conn() as conn:
+            row = conn.execute("SELECT kind, scope, source FROM memories WHERE id = ? AND valid_to IS NULL",
+                               (memory_id,)).fetchone()
+            if row is None:
+                return None
+            if row["kind"] != HANDOFF_KIND:
+                raise ValueError(f"closes_when only applies to kind='{HANDOFF_KIND}'")
+            source = {**json.loads(row["source"] or "{}"), "closes_when": cleaned}
+            conn.execute("UPDATE memories SET source = ? WHERE id = ?", (json.dumps(source), memory_id))
+            return {"id": memory_id, "scope": row["scope"], "closes_when": cleaned}
+
     def needs_check(self, scope: Optional[str] = None, limit: int = 3,
-                    stale_days: int = STALE_DAYS) -> List[Dict[str, Any]]:
+                    stale_days: int = STALE_DAYS, include_global: bool = True) -> List[Dict[str, Any]]:
         """Active non-bulk memories not saved or verified for stale_days, longest-unchecked first."""
-        clause, params = scope_filter(scope)
+        if not include_global and scope and scope != "all":
+            clause, params = "scope = ?", [scope]
+        else:
+            clause, params = scope_filter(scope)
         cutoff = (datetime.now(timezone.utc) - timedelta(days=stale_days)).isoformat()
         with self._get_conn() as conn:
             rows = conn.execute(
@@ -907,8 +927,9 @@ class MemoryDatabase:
             "has_more_retired": len(retired) > limit,
         }
 
-    def open_handoffs(self, scope: Optional[str] = None, limit: int = MAX_OPEN_HANDOFFS) -> List[Dict[str, Any]]:
-        """Active handoff items for a scope (exact scope match unless scope is None/'all'), newest first."""
+    def open_handoffs(self, scope: Optional[str] = None, limit: Optional[int] = MAX_OPEN_HANDOFFS) -> List[Dict[str, Any]]:
+        """Active handoff items for a scope (exact scope match unless scope is None/'all'), newest first.
+        limit=None returns all of them."""
         if not scope or scope == "all":
             clause, params = "1=1", []
         else:
@@ -917,7 +938,7 @@ class MemoryDatabase:
             rows = conn.execute(
                 f"SELECT id, kind, scope, content, source, tags, created_by, valid_from FROM memories "
                 f"WHERE valid_to IS NULL AND kind = ? AND {clause} ORDER BY valid_from DESC, id DESC LIMIT ?",
-                [HANDOFF_KIND, *params, limit],
+                [HANDOFF_KIND, *params, -1 if limit is None else limit],
             ).fetchall()
         return [{**dict(r), "source": json.loads(r["source"] or "{}"), "tags": json.loads(r["tags"] or "[]")}
                 for r in rows]

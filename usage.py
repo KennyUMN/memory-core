@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from database import BULK_KINDS, MemoryDatabase, canonical_scope, recall_excluded_kinds, redact_secrets
+from handoff_review import HandoffReview
 
 log = logging.getLogger("memory-core.usage")
 
@@ -34,6 +35,14 @@ ACTED_BOOST_MIN_RATE = 0.6
 ACTED_BOOST = 0.004
 ACTED_RATES_CACHE_SECONDS = 60
 ACTED_RATES_CACHE_MAX_WINDOWS = 4
+
+# A fact shown in this many sessions within the window, and used in none, drops out of automatic briefs.
+MUTE_MIN_SESSIONS = 8
+MUTE_WINDOW_DAYS = 60
+# Decisions, procedures, and core facts can guide a session that never cites them, so they are never muted.
+MUTABLE_KINDS = ("fact", "episode")
+# Reports from this version on count memory_get as use; older ones miss it and cannot prove a fact unused.
+MUTE_MIN_SIGNAL = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -109,7 +118,7 @@ def summarize_boost_rerank(
     return {"promoted": len(top_promoted), "survived": survived, "overwritten": len(top_promoted) - survived}
 
 
-class LoggedDatabase(MemoryDatabase):
+class LoggedDatabase(HandoffReview, MemoryDatabase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         with self._get_conn() as conn:
@@ -350,8 +359,10 @@ class LoggedDatabase(MemoryDatabase):
 
     def log_use(self, ids: List[int], *, injected: int, session_id: str = "",
                 injected_ids: Optional[List[int]] = None,
-                injected_exposures: Optional[List[Dict[str, Any]]] = None) -> List[int]:
+                injected_exposures: Optional[List[Dict[str, Any]]] = None, signal: int = 1) -> List[int]:
         """Record which injected memories a session acted on; ids that no longer exist are dropped.
+
+        A report covers its whole session, so it replaces the one that session sent before.
 
         injected_ids attribute the injection denominator to scope and kind; injected_exposures
         carry per-id channel and 1-based rank so exposure and position bias can be separated."""
@@ -379,11 +390,50 @@ class LoggedDatabase(MemoryDatabase):
                     known_injected = rows
         known_exposures = [exposure_by_id[mid] for mid in known_injected if mid in exposure_by_id]
         if known or known_injected:
-            detail: Dict[str, Any] = {"injected": injected, "session_id": session_id, "injected_ids": known_injected}
+            detail: Dict[str, Any] = {"injected": injected, "session_id": session_id, "injected_ids": known_injected,
+                                      "signal": signal}
             if known_exposures:
                 detail["injected_exposures"] = known_exposures
             self._log("used", ids=known, detail=detail)
+            if session_id:
+                self._drop_older_reports(session_id)
         return known
+
+    def _drop_older_reports(self, session_id: str) -> None:
+        """Keep only this agent's newest used event for a session."""
+        match = "type = 'used' AND agent = ? AND json_extract(detail, '$.session_id') = ?"
+        params = (current_agent.get(), session_id)
+        try:
+            with self._get_conn() as conn:
+                conn.execute(f"DELETE FROM events WHERE {match} AND id < (SELECT MAX(id) FROM events WHERE {match})",
+                             params * 2)
+        except sqlite3.Error:
+            log.exception("failed to drop older used events")
+
+    def muted_ids(self, now: Optional[datetime] = None) -> Set[int]:
+        """Active facts that automatic briefs skip: shown in MUTE_MIN_SESSIONS+ recent sessions, used in none.
+
+        A verify restarts the count, and old sessions leave the window, so a muted fact gets another chance."""
+        since = ((now or datetime.now(timezone.utc)) - timedelta(days=MUTE_WINDOW_DAYS)).isoformat()
+        shown: Dict[int, List[str]] = {}
+        used: Set[int] = set()
+        kinds = ",".join("?" * len(MUTABLE_KINDS))
+        with self._get_conn() as conn:
+            for r in conn.execute(
+                    "SELECT ts, result_ids, json_extract(detail, '$.injected_ids') injected_ids FROM events "
+                    "WHERE type = 'used' AND ts >= ? AND json_extract(detail, '$.signal') >= ?",
+                    (since, MUTE_MIN_SIGNAL)):
+                used |= set(json.loads(r["result_ids"] or "[]"))
+                for mid in json.loads(r["injected_ids"] or "[]"):
+                    shown.setdefault(mid, []).append(r["ts"])
+            often = [mid for mid, stamps in shown.items() if len(stamps) >= MUTE_MIN_SESSIONS and mid not in used]
+            if not often:
+                return set()
+            rows = conn.execute(
+                f"SELECT id, verified_at FROM memories WHERE valid_to IS NULL AND kind IN ({kinds}) "
+                "AND id IN (SELECT value FROM json_each(?))", (*MUTABLE_KINDS, json.dumps(often))).fetchall()
+        return {r["id"] for r in rows
+                if sum(ts > (r["verified_at"] or "") for ts in shown[r["id"]]) >= MUTE_MIN_SESSIONS}
 
     def log_context_pack(self, *, scope=None, k=None, ids=(), served_chars=0, latency_ms=0.0,
                          open_handoffs=0, to_verify=0) -> None:

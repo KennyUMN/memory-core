@@ -98,21 +98,35 @@ def report_use(stdin_text: str, env: dict, post: Optional[Post] = None) -> str:
     sampled_exposures = [e for e in exposures if e["id"] in sampled_set]
     post(url, token, "/api/v1/used", {"ids": used[:MAX_USED_IDS], "injected": len(injected),
                                       "session_id": str(sid)[:SESSION_ID_CHARS],
+                                      "signal": recall_use.SIGNAL_VERSION,
                                       "injected_ids": sampled,
                                       "injected_exposures": sampled_exposures})
     return f"used {len(used)} of {len(injected)}"
 
 
+def _is_turn_end(stdin_text: str) -> bool:
+    try:
+        return json.loads(stdin_text or "{}").get("hookEventName") == "Stop"
+    except (ValueError, AttributeError):
+        return False
+
+
 def main() -> int:
     stdin_text = sys.stdin.read()
+    # Antigravity has no session-end event. Its Stop fires after every turn, which is too often for a baton,
+    # while a use report replaces the session's earlier one.
+    turn_end = _is_turn_end(stdin_text)
     try:
-        run(stdin_text, dict(os.environ))
+        if not turn_end:
+            run(stdin_text, dict(os.environ))
     except Exception as exc:  # a baton is best effort and must never fail the session
         print(f"memory-core baton skipped: {exc!r}", file=sys.stderr)
     try:
         report_use(stdin_text, dict(os.environ))
     except Exception as exc:  # usage reporting is best effort too
         print(f"memory-core use report skipped: {exc!r}", file=sys.stderr)
+    if turn_end:
+        print("{}")
     return 0
 
 

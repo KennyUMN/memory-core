@@ -22,7 +22,7 @@ I run it on a home server and use it daily across agents, so a fact one agent le
 
 ## Session-start brief
 
-Agents only save facts when they call `memory_remember` themselves. `hooks/session_context.py` delivers those facts automatically at session start: it asks the server for the repo scope's context pack (`include_global=false`), then injects open `handoff` items, the repo's top active memories, facts unchecked for 30+ days (`memory_verify`), and look-alike scopes when the repo's own scope is empty. It prints nothing when nothing needs attention, gives up after 3 seconds, and always exits 0. Set `MEMORY_CORE_URL` and `MEMORY_CORE_TOKEN`, then wire it into Claude Code (`~/.claude/settings.json`) or Antigravity (`~/.gemini/config/hooks.json`):
+Agents only save facts when they call `memory_remember` themselves. `hooks/session_context.py` delivers those facts automatically at session start: it asks the server for the repo scope's context pack (`include_global=false`), then injects open `handoff` items, the repo's top active memories, the repo's own facts unchecked for 30+ days (`memory_verify`), and look-alike scopes when the repo's own scope is empty. It prints nothing when nothing needs attention, gives up after 3 seconds, and always exits 0. Set `MEMORY_CORE_URL` and `MEMORY_CORE_TOKEN`, then wire it into Claude Code (`~/.claude/settings.json`) or Antigravity (`~/.gemini/config/hooks.json`):
 
 ```json
 {
@@ -46,9 +46,15 @@ For Antigravity (`hooks.json`), the same script auto-detects the `SessionStart` 
 }
 ```
 
+Wire the same script to `SubagentStart` to brief Claude Code subagents, which start without the parent session's context. They get the standing brief and the repo's newest facts in at most 1,200 characters, without open handoffs or upkeep requests, and the hook retires and verifies nothing:
+
+```json
+{ "hooks": { "SubagentStart": [ { "hooks": [ { "type": "command", "command": "python3 /path/to/memory-core/hooks/session_context.py", "timeout": 5 } ] } ] } }
+```
+
 ## Prompt recall
 
-`hooks/prompt_recall.py` runs on Claude Code's `UserPromptSubmit`, so agents get the facts that match a prompt without deciding to call `memory_recall`. It recalls in the repo scope (global facts included) and injects at most three facts whose cross-encoder `rerank_score` is at least 0.5, falling back to cosine similarity of 0.5 when the reranker is off. Facts already injected earlier in the session are not repeated, and prompts under 20 characters or starting with `/` are skipped. A resume prompt ("lanjut", "continue", "where did we leave off", up to three extra words) injects the repo's open handoffs and its five newest memories, plus the usual recall when the prompt is long enough to search. The SessionStart brief records the ids it shows, so neither hook repeats them. A compaction fires SessionStart with source `compact`: the hook clears the session's record, because the summary dropped what was injected, and re-sends only the open handoffs, so prompt recall brings other facts back when a later prompt matches them. Match `compact` in the SessionStart hook as shown above. Requests carry `X-Memory-Source: hook`, so these automatic recalls stay out of the dashboard's weak-query list. Like the brief, it prints nothing when nothing matches and always exits 0.
+`hooks/prompt_recall.py` runs on Claude Code's `UserPromptSubmit`, so agents get the facts that match a prompt without deciding to call `memory_recall`. It recalls in the repo scope (global facts included) and injects at most three facts whose cross-encoder `rerank_score` is at least 0.5, falling back to cosine similarity of 0.5 when the reranker is off or too slow: the hook gives up after 3 s, so the server stops waiting for the reranker 2.5 s into a hook request and answers in fused order. A fact unchecked for 30+ days, or whose file anchor no longer holds in this checkout (badged `[anchor moved: path]`), must clear 0.75 (cosine 0.65). Facts already injected earlier in the session are not repeated, and prompts under 20 characters or starting with `/` are skipped. A resume prompt ("lanjut", "continue", "where did we leave off", up to three extra words) injects the repo's open handoffs and its five newest memories, plus the usual recall when the prompt is long enough to search. The SessionStart brief records the ids it shows, so neither hook repeats them. A compaction fires SessionStart with source `compact`: the hook clears the session's record, because the summary dropped what was injected, and re-sends only the open handoffs, so prompt recall brings other facts back when a later prompt matches them. Match `compact` in the SessionStart hook as shown above. Requests carry `X-Memory-Source: hook`, so these automatic recalls stay out of the dashboard's weak-query list. Like the brief, it prints nothing when nothing matches and always exits 0.
 
 ```json
 {
@@ -100,7 +106,7 @@ An agent can save a handoff with `closes_when`, up to three conditions that toge
 
 At session start, `hooks/session_context.py` checks the conditions of the repo's open handoffs before it prints the brief, and retires each handoff whose conditions all hold. The retire reason names the proof, such as `closes_when met: PR #22 merged`. Commits and files are read from the default branch as last fetched, so uncommitted or unmerged work never closes a handoff. A condition the hook cannot decide (no remote, no `gh`, offline) leaves the handoff open, and the checks share a budget of 2.5 seconds. Undo on the dashboard brings a handoff back without its conditions, so the next session does not retire it again.
 
-Leave `closes_when` out when anything would remain after the merge, such as a deploy or a manual check. To add it to an existing handoff, save the handoff again with `supersedes`.
+Leave `closes_when` out when anything would remain after the merge, such as a deploy or a manual check. To add it to an existing handoff, accept triage's suggestion on the dashboard (see Handoff review) or save the handoff again with `supersedes`.
 
 ## Standing answers
 
@@ -114,9 +120,19 @@ python standing.py --scope project:x  # one scope
 0 3 * * * cd ~/stacks/memory-core && venv/bin/python standing.py   # nightly cron
 ```
 
+## Memory use and muting
+
+When a session ends, `hooks/session_end.py` reads its transcript and reports which injected memories the agent acted on. A memory counts as used when the agent writes its `#id`, opens it with `memory_get`, or verifies, forgets, or supersedes it. A report covers the whole session and replaces that session's earlier one. Antigravity has no session-end event, so wire the same script to `Stop`, where it sends only the use report and writes no git baton:
+
+```json
+{ "memory-core-use": { "Stop": [ { "type": "command", "command": "python3 /path/to/memory-core/hooks/session_end.py", "timeout": 5 } ] } }
+```
+
+A `fact` or `episode` shown in 8 or more sessions within 60 days, and used in none of them, is muted: automatic briefs skip it and show the next newest memory instead. Prompt recall, `memory_recall`, and `memory_context_pack` still return it, and the dashboard marks it "muted in briefs". It can still appear in the list of facts not checked for 30+ days. Verifying it restarts the count, and it also comes back once the old sessions leave the window. Decisions, procedures, and core facts are never muted, because an agent can follow them without citing them. Only reports that count `memory_get` are considered, so muting starts from sessions after this version.
+
 ## Handoff triage
 
-Agents often save finished-work notes and settled facts as `handoff`, and the SessionStart brief then pins them as open work in every session. `triage.py` asks the same chat endpoint as `standing.py` (same key, same zero-retention pinning) whether each open handoff still names something to do, check, decide, or watch (`task`) or only records what is true or done (`fact`). When unsure, the model is told to answer `task`. Facts are reclassified in place, keeping their id and history. Each change is logged as a `reclassify` event with the model's reason, so the dashboard's changes list shows it with an Undo button. Confirmed tasks are logged as `triage_checked` and skipped for 7 days (`--force` rechecks them sooner), while git batons (they retire themselves), handoffs younger than two days, and handoffs anyone has ever changed back to `handoff` are never sent, so an Undo sticks. When a task's text names the PR, commit, or file that would finish it, the report also prints a suggested `closes_when`, which it never attaches itself. Run it before `standing.py`, so the converted facts feed that night's briefs:
+Agents often save finished-work notes and settled facts as `handoff`, and the SessionStart brief then pins them as open work in every session. `triage.py` asks the same chat endpoint as `standing.py` (same key, same zero-retention pinning) whether each open handoff still names something to do, check, decide, or watch (`task`) or only records what is true or done (`fact`). When unsure, the model is told to answer `task`. Facts are reclassified in place, keeping their id and history. Each change is logged as a `reclassify` event with the model's reason, so the dashboard's changes list shows it with an Undo button. Confirmed tasks are logged as `triage_checked` and skipped for 7 days (`--force` rechecks them sooner), while git batons (they retire themselves), handoffs younger than two days, and handoffs anyone has ever changed back to `handoff` are never sent, so an Undo sticks. When a task's text names the PR, commit, or file that would finish it, triage also stores a suggested `closes_when` for the review list below; it never attaches one itself. Run it before `standing.py`, so the converted facts feed that night's briefs:
 
 ```bash
 python triage.py --dry-run            # ask the model and print verdicts; change nothing
@@ -124,6 +140,16 @@ python triage.py --scope project:x    # one scope
 python triage.py --force              # recheck tasks within the 7-day cooldown
 45 2 * * * cd ~/stacks/memory-core && venv/bin/python triage.py    # nightly cron
 ```
+
+## Handoff review
+
+The dashboard's "Needs you" section lists manual handoffs that need a decision: those with a suggested `closes_when`, those shown in 5 or more sessions that never acted on them, and those open for 14+ days.
+
+- **Accept** attaches the suggested conditions exactly as shown. Until then a suggestion changes nothing.
+- **Close** retires the handoff. Undo is under "Changed on its own".
+- **Snooze** keeps it out of startup briefs and resume prompts for 7 days, after which it comes back by itself. **Wake** ends a snooze early. Explicit recall still finds a snoozed handoff.
+
+Startup briefs also list ignored handoffs after all others, so the three visible places go to work that still gets picked up. Git batons are never ranked down, and a handoff back from a snooze keeps its normal place for a week.
 
 ## Stack
 

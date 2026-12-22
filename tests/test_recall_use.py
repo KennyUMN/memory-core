@@ -1,3 +1,4 @@
+import io
 import json
 import sys
 from datetime import datetime, timedelta, timezone
@@ -14,7 +15,7 @@ from session_context import DATA_NOTICE  # noqa: E402
 
 import server  # noqa: E402
 from reranker import RerankError  # noqa: E402
-from usage import LoggedDatabase, summarize_boost_rerank  # noqa: E402
+from usage import MUTE_MIN_SESSIONS, MUTE_WINDOW_DAYS, LoggedDatabase, summarize_boost_rerank  # noqa: E402
 
 AUTH = {"Authorization": "Bearer replace-with-a-long-random-token-for-claude-code"}
 
@@ -68,6 +69,110 @@ def test_actions_inside_scripts_and_supersedes_count():
     assert recall_use.used_ids(lines)[0] == [11, 12]
 
 
+def test_opening_the_full_text_counts_as_use():
+    lines = transcript(
+        injection(21, 22, 23, 24),
+        tool("mcp__memory-core__memory_get", {"ids": [21, 99]}),
+        tool("REPL", {"code": "await tools['mcp__memory-core__memory_get']({ids: [22]}); api('memory_get', '{\"ids\": [23]}')"}),
+        tool("Bash", {"command": "echo ids: [24]"}),
+    )
+    assert recall_use.used_ids(lines)[0] == [21, 22, 23]
+
+
+def agy(type_, source="MODEL", **fields):
+    return {"type": type_, "source": source, **fields}
+
+
+def agy_call(name, arguments):
+    return {"name": "call_mcp_tool", "args": {"Arguments": json.dumps(arguments), "ServerName": '"memory-core"',
+                                              "ToolName": json.dumps(name)}}
+
+
+def agy_transcript():
+    brief = injection(31, 32, 33, 34)["attachment"]["content"][0]
+    return transcript(
+        agy("SYSTEM_MESSAGE", "SYSTEM_SDK", content="injected by a PreInvocation hook:\n" + brief),
+        agy("PLANNER_RESPONSE", tool_calls=[agy_call("memory_forget", {"id": 31, "reason": "done"}),
+                                            agy_call("memory_get", {"ids": [32]})]),
+        agy("GENERIC", content=json.dumps({"saved_ids": [34]})),
+        agy("PLANNER_RESPONSE", content="Saved as #34."),
+    )
+
+
+def test_antigravity_transcripts_are_read_too():
+    used, injected, exposures = recall_use.used_with_exposures(agy_transcript())
+    assert (used, injected) == ([31, 32], [31, 32, 33])
+    assert exposures[0] == {"id": 31, "channel": "prompt_recall", "rank": 1}
+
+
+def test_antigravity_stop_reports_use_without_writing_a_baton(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "t.jsonl"
+    path.write_text("\n".join(agy_transcript()))
+    calls = []
+    monkeypatch.setattr(session_end, "api", lambda *a: calls.append(a) or {})
+    monkeypatch.setattr(session_end, "run", lambda *a: pytest.fail("a turn end must not write a baton"))
+    monkeypatch.setenv("MEMORY_CORE_URL", "http://x")
+    monkeypatch.setenv("MEMORY_CORE_TOKEN", "t")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(
+        {"hookEventName": "Stop", "conversationId": "c1", "transcriptPath": str(path), "cwd": str(tmp_path)})))
+    assert session_end.main() == 0
+    assert json.loads(capsys.readouterr().out) == {}
+    assert [(c[2], c[3]["ids"], c[3]["session_id"]) for c in calls] == [("/api/v1/used", [31, 32], "c1")]
+
+
+def test_a_later_report_replaces_the_sessions_earlier_one(db):
+    db.log_use([], injected=1, session_id="s1", injected_ids=[1])
+    db.log_use([], injected=1, session_id="s2", injected_ids=[1])
+    db.log_use([1], injected=1, session_id="s1", injected_ids=[1])
+    assert db.acted_map() == {1: {"injected": 2, "used": 1}}
+
+
+def show(db, mid, sessions, used=(), signal=2, prefix="m"):
+    for n in range(sessions):
+        db.log_use(list(used), injected=1, session_id=f"{prefix}{n}", injected_ids=[mid], signal=signal)
+
+
+def test_facts_shown_often_and_never_used_are_muted(db):
+    show(db, 1, MUTE_MIN_SESSIONS - 1)
+    assert db.muted_ids() == set()
+    show(db, 1, 1, prefix="last")
+    assert db.muted_ids() == {1}
+    assert db.muted_ids(datetime.now(timezone.utc) + timedelta(days=MUTE_WINDOW_DAYS + 1)) == set()
+    db.verify(1)
+    assert db.muted_ids() == set()
+
+
+def test_one_use_keeps_a_fact_unmuted(db):
+    show(db, 1, MUTE_MIN_SESSIONS)
+    show(db, 1, 1, used=[1], prefix="hit")
+    assert db.muted_ids() == set()
+
+
+def test_older_reports_and_guiding_kinds_never_mute(db):
+    decision = db.remember(["always use uv"], [None], scope="project:x", kind="decision")["saved_ids"][0]
+    show(db, 1, MUTE_MIN_SESSIONS, signal=1)
+    show(db, decision, MUTE_MIN_SESSIONS, prefix="d")
+    assert db.muted_ids() == set()
+
+
+@pytest.mark.asyncio
+async def test_briefs_skip_muted_facts_and_backfill_while_mcp_and_browse_still_show_them(db):
+    fresh = db.remember(["two"], [None], scope="project:x")["saved_ids"][0]
+    show(db, fresh, MUTE_MIN_SESSIONS)
+    async with httpx.AsyncClient(transport=ASGITransport(app=server.app), base_url="http://test") as client:
+        body = {"scope": "project:x", "k": 1, "include_global": False}
+        pack = (await client.post("/api/v1/context-pack", headers=AUTH, json=body)).json()
+        rows = (await client.get("/api/v1/browse?scope=project:x", headers=AUTH)).json()["items"]
+    assert [m["id"] for m in pack["memories"]] == [1] and pack["muted_memories"] == [fresh]
+    assert {r["id"]: r["muted"] for r in rows} == {1: False, fresh: True}
+    token = server.current_source.set("mcp")
+    try:
+        asked = await server.build_context_pack("project:x", None, 1, include_global=False)
+    finally:
+        server.current_source.reset(token)
+    assert [m["id"] for m in asked["memories"]] == [fresh]
+
+
 def test_report_use_posts_counts_for_the_transcript(tmp_path):
     path = tmp_path / "t.jsonl"
     path.write_text("\n".join(transcript(injection(3, 4), said("Using #4."))) + "\nnot json\n")
@@ -77,7 +182,7 @@ def test_report_use_posts_counts_for_the_transcript(tmp_path):
                                  post=lambda *a: calls.append(a) or {})
     assert out == "used 1 of 2"
     assert calls[0][2:] == ("/api/v1/used", {"ids": [4], "injected": 2, "session_id": "abc",
-                                              "injected_ids": [3, 4],
+                                              "signal": 2, "injected_ids": [3, 4],
                                               "injected_exposures": [
                                                   {"id": 3, "channel": "prompt_recall", "rank": 1},
                                                   {"id": 4, "channel": "prompt_recall", "rank": 2},

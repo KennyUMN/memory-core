@@ -337,6 +337,12 @@ def test_clip_hint_is_omitted_when_only_omitted_handoffs_were_long():
     assert "(+2 more open handoffs; call memory_context_pack for the rest)" in text
 
 
+def test_overflow_counts_handoffs_the_server_left_out():
+    handoffs = [{"id": 100 + i, "scope": SCOPE, "content": f"Short {i}."} for i in range(4)]
+    text = hook.render(SCOPE, pack(open_handoffs=handoffs, more_open_handoffs=7))
+    assert "(+8 more open handoffs;" in text
+
+
 def test_render_badges_stale_manual_handoffs_but_not_fresh_or_git_batons():
     old = (datetime.now(timezone.utc) - timedelta(days=19)).isoformat()
     fresh = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()
@@ -350,3 +356,40 @@ def test_render_badges_stale_manual_handoffs_but_not_fresh_or_git_batons():
     assert "#1 [open 19d] Old manual note." in text
     assert "[open" not in text.split("#2")[1].split("\n")[0]
     assert "[open" not in text.split("#3")[1].split("\n")[0]
+
+
+def subagent_stdin(repo, **fields):
+    return json.dumps({"session_id": "parent", "cwd": str(repo), "hook_event_name": "SubagentStart",
+                       "agent_id": "a1", "agent_type": "Explore", **fields})
+
+
+SUBAGENT_PACK = pack(
+    open_handoffs=[{"id": 30, "scope": SCOPE, "content": "Deploy it.", "tags": ["auto-git"]}],
+    memories=[{"id": 8, "scope": SCOPE, "content": "Port is 8420."}, {"id": 9, "scope": "global", "content": "Elsewhere."}],
+    to_verify=STALE[:1], standing_answer={"id": 40, "content": "Repo summary."})
+
+
+def test_subagent_gets_repo_facts_once_without_open_work_or_server_changes(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
+    repo, api = git_repo(tmp_path), FakeApi(SUBAGENT_PACK)
+    text = hook.run(subagent_stdin(repo), ENV, api)
+    assert hook.DATA_NOTICE in text and "#8 Port is 8420." in text and "#40 [standing brief]" in text
+    assert not any(mid in text for mid in ("#30", "#12", "#9"))
+    assert hook.run(subagent_stdin(repo), ENV, api) == ""  # a resume repeats nothing
+    assert "#8" in hook.run(subagent_stdin(repo, agent_id="a2"), ENV, api)
+    assert {c[2] for c in api.calls} == {"/api/v1/context-pack"}
+    assert hook.seen_ids.load("parent") == set()
+
+
+def test_subagent_brief_skips_unrelated_helpers_and_stays_short(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
+    repo = git_repo(tmp_path)
+    api = FakeApi(pack(memories=[{"id": i, "scope": SCOPE, "content": "x" * 500} for i in range(1, 30)]))
+    assert hook.run(subagent_stdin(repo, agent_type="web-fetch"), ENV, api) == "" and api.calls == []
+    assert len(hook.run(subagent_stdin(repo), ENV, api)) <= hook.MAX_SUBAGENT_CHARS
+    assert hook.run(subagent_stdin(repo, agent_id="a3"), ENV, FakeApi(pack())) == ""
+
+
+def test_subagent_output_names_its_event():
+    out = hook.format_output({"hook_event_name": "SubagentStart"}, "x")["hookSpecificOutput"]
+    assert out == {"hookEventName": "SubagentStart", "additionalContext": "x"}

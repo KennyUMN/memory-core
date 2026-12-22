@@ -57,6 +57,12 @@ class RerankerClient:
             await self._client.aclose()
         self._client = None
 
+    def record_failure(self) -> None:
+        """Count a failed call; CIRCUIT_BREAKER_FAILURES in a row pause the reranker for a while."""
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= CIRCUIT_BREAKER_FAILURES:
+            self._circuit_open_until = time.monotonic() + CIRCUIT_BREAKER_RESET_TIMEOUT
+
     async def rerank(self, query: str, documents: List[str]) -> List[tuple]:
         """(index, relevance_score) pairs for documents, best first."""
         if not documents:
@@ -74,9 +80,7 @@ class RerankerClient:
             if sorted(i for i, _ in ranked) != list(range(len(documents))):
                 raise RerankError(f"rerank API returned indices for {len(ranked)} of {len(documents)} documents")
         except (httpx.HTTPError, ValueError, KeyError, TypeError, RerankError) as exc:
-            self._consecutive_failures += 1
-            if self._consecutive_failures >= CIRCUIT_BREAKER_FAILURES:
-                self._circuit_open_until = time.monotonic() + CIRCUIT_BREAKER_RESET_TIMEOUT
+            self.record_failure()
             if isinstance(exc, RerankError):
                 raise
             raise RerankError(f"rerank failed: {exc!r}") from exc

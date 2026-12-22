@@ -5,7 +5,8 @@ Runs one memory-core recall per user prompt in the repo scope (global facts incl
 MAX_FACTS facts whose cross-encoder rerank_score clears MIN_RERANK_SCORE. Cosine similarity alone
 cannot tell a relevant fact from noise (unrelated facts reach 0.44), so it gates only when the
 reranker is off. Facts unchecked for 30+ days must clear a higher bar (STALE gates) and are badged
-[unchecked Nd] when injected, so a stale fact reads as a lead to re-check, not settled truth.
+[unchecked Nd] when injected, so a stale fact reads as a lead to re-check, not settled truth. A fact
+whose file anchor no longer holds in this checkout gets the same higher bar and an [anchor moved: path] badge.
 Facts already injected earlier in the session are not repeated, and Antigravity's
 repeated PreInvocation calls for the same user message are skipped after the first invocation.
 Short prompts, slash commands, and harness payloads such as <task-notification> are skipped.
@@ -28,13 +29,16 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import git_baton  # noqa: E402
 import seen_ids  # noqa: E402
 from session_context import (  # noqa: E402
     CLIP_HINT,
     DATA_NOTICE,
     _clip,
     _extract_cwd,
+    _anchors_of,
     _is_antigravity,
+    anchored_tag,
     any_clipped,
     project_scope,
     stale_tag,
@@ -93,10 +97,27 @@ def worth_recalling(prompt: str) -> bool:
     return len(text) >= MIN_PROMPT_CHARS and not text.startswith(("/", "<"))
 
 
+def tag_moved_anchors(facts: Iterable[Dict[str, Any]], scope: str, cwd: str) -> List[Dict[str, Any]]:
+    """The facts, with anchor_tag set on each one whose file anchor no longer holds in this checkout.
+
+    Relative anchors are paths in the fact's own repo, so another scope's fact is checked only when
+    all its anchors are absolute."""
+    facts = list(facts)
+    if not any(_anchors_of(f) for f in facts):
+        return facts
+    root = git_baton._git(cwd, "rev-parse", "--show-toplevel") or cwd
+
+    def tag(fact: Dict[str, Any]) -> str:
+        here = fact.get("scope") == scope or all(Path(a["path"]).is_absolute() for a in _anchors_of(fact))
+        return anchored_tag(fact, root) if here else ""
+
+    return [{**f, "anchor_tag": tag(f)} for f in facts]
+
+
 def is_confident(result: Dict[str, Any]) -> bool:
-    """A fact unchecked 30+ days must clear a higher bar: it is a lead to re-check, not settled truth."""
+    """A fact unchecked 30+ days, or whose anchor moved, must clear a higher bar: it is a lead to re-check."""
     days = unchecked_days(result)
-    stale = days is not None and days >= 30
+    stale = (days is not None and days >= 30) or bool(result.get("anchor_tag"))
     if result.get("rerank_score") is not None:
         return result["rerank_score"] >= (STALE_MIN_RERANK_SCORE if stale else MIN_RERANK_SCORE)
     return (result.get("similarity") or 0) >= (STALE_MIN_SIMILARITY if stale else MIN_SIMILARITY)
@@ -113,18 +134,18 @@ def render(scope: str, facts: List[Dict[str, Any]]) -> str:
     lines = [f"memory-core recall for this prompt ({scope}):", f"  {DATA_NOTICE}"]
     if any_clipped(facts):
         lines.append(f"  {CLIP_HINT}")
-    lines += [f"  #{f['id']} [{f['scope']}]{stale_tag(f)} {_clip(f['content'])}" for f in facts]
+    lines += [f"  #{f['id']} [{f['scope']}]{stale_tag(f)}{f.get('anchor_tag', '')} {_clip(f['content'])}" for f in facts]
     return "\n".join(lines)
 
 
 def resume_items(url: str, token: str, scope: str, get: Fetch,
                  seen: Set[int]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Open handoffs and the newest other memories in scope, both newest first, minus ones already shown."""
+    """Open handoffs and the newest other memories in scope, both newest first, minus snoozed, muted or already shown ones."""
     def items(**query: Any) -> List[Dict[str, Any]]:
         page = get(url, token, "/api/v1/browse?" + urllib.parse.urlencode({"scope": scope, **query}))
-        return [m for m in page.get("items") or [] if m["id"] not in seen]
+        return [m for m in page.get("items") or [] if m["id"] not in seen and not (m.get("snoozed_until") or m.get("muted"))]
 
-    handoffs = items(kind="handoff", limit=RESUME_HANDOFFS)
+    handoffs = items(kind="handoff", limit=2 * RESUME_HANDOFFS)[:RESUME_HANDOFFS]
     recent = [m for m in items(limit=RESUME_RECENT + RESUME_HANDOFFS) if m.get("kind") != "handoff"]
     return handoffs, recent[:RESUME_RECENT]
 
@@ -139,7 +160,7 @@ def render_resume(scope: str, handoffs: List[Dict[str, Any]], recent: List[Dict[
                          ("Newest memories in this repo:", recent)):
         if group:
             lines.append(f"  {title}")
-            lines += [f"  #{m['id']} [{m.get('kind', 'fact')}]{stale_tag(m)} {_clip(m['content'])}" for m in group]
+            lines += [f"  #{m['id']} [{m.get('kind', 'fact')}]{stale_tag(m)}{m.get('anchor_tag', '')} {_clip(m['content'])}" for m in group]
     return "\n".join(lines)
 
 
@@ -207,14 +228,16 @@ def run(stdin_text: str, env: dict, call: Optional[Recall] = None, get: Optional
     blocks, shown = [], []
     if resume:
         handoffs, recent = resume_items(url, token, scope, get if get is not None else fetch, seen)
+        recent = tag_moved_anchors(recent, scope, str(cwd))
         shown += handoffs + recent
         blocks.append(render_resume(scope, handoffs, recent))
     if searchable:
         reply = (call if call is not None else recall)(
             url, token, {"query": prompt.strip()[:MAX_QUERY_CHARS], "scope": scope, "k": RECALL_K})
-        facts = pick(reply.get("results") or [], seen | {m["id"] for m in shown})
+        scope = reply.get("scope") or scope
+        facts = pick(tag_moved_anchors(reply.get("results") or [], scope, str(cwd)), seen | {m["id"] for m in shown})
         shown += facts
-        blocks.append(render(reply.get("scope") or scope, facts))
+        blocks.append(render(scope, facts))
     seen_ids.add(session_id, (m["id"] for m in shown))
     if pre_invocation:
         _mark_prompt_seen(session_id, prompt)

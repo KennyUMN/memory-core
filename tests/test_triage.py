@@ -175,8 +175,12 @@ def test_suggests_only_conditions_written_in_the_handoff_and_attaches_nothing(tm
         {"id": invented, "verdict": "task", "why": "open", "closes_when": [{"pr": 22}]},
         {"id": malformed, "verdict": "task", "why": "open", "closes_when": [{"commit": "abc1234", "pr": 1}]},
     ])
+    run(db, FakeModel(reply=reply), dry_run=True)
+    assert db.review_queue()["items"] == []
     suggested = [line for line in run(db, FakeModel(reply=reply)) if line.startswith("suggest")]
+    stored = {i["id"]: i["suggestion"] for i in db.review_queue()["items"]}
+    assert stored == {pr: [{"pr": 22}], path: [{"path": "src/a.py", "contains": "RETRIES"}]}
     assert len(suggested) == 2
-    assert f'suggest #{pr} [{SCOPE}]: closes_when=[{{"pr": 22}}] (re-save with supersedes={pr} to attach it)' in suggested
+    assert f'suggest #{pr} [{SCOPE}]: closes_when=[{{"pr": 22}}] (accept it on the dashboard to attach it)' in suggested
     assert any(line.startswith(f"suggest #{path} ") for line in suggested)
     assert all("closes_when" not in h["source"] for h in db.open_handoffs(SCOPE))

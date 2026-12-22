@@ -7,7 +7,8 @@ compact startup brief containing open cross-agent handoffs, top repo memories, f
 (git_baton.py) this checkout left on its current branch are retired instead of shown once that
 branch is clean and pushed, and any baton whose commit already landed in the remote default branch
 is retired too. A handoff saved with close conditions (closes_when.py) is retired once they all hold.
-Prints nothing when nothing needs attention.
+Prints nothing when nothing needs attention. As a SubagentStart hook it gives a new subagent a shorter
+brief: the repo's facts without its open work, and it retires and verifies nothing.
 
 Stdlib only. It never fails the session: every error ends in a quiet exit 0.
 """
@@ -20,7 +21,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import closes_when  # noqa: E402
@@ -31,6 +32,9 @@ REQUEST_TIMEOUT = 3.0
 GIT_TIMEOUT = 2.0
 PACK_K = 5
 MAX_CONTEXT_CHARS = 2400
+MAX_SUBAGENT_CHARS = 1200
+# Built-in helpers whose work never depends on this repo.
+SKIPPED_SUBAGENTS = {"claude-code-guide", "statusline-setup", "web-fetch"}
 MAX_HANDOFFS_SHOWN = 3
 MAX_FACT_CHARS = 160
 MAX_STANDING_CHARS = 240
@@ -191,7 +195,7 @@ def render(scope: str, pack: Dict[str, Any], host: Optional[str] = None, handoff
             "header": "- Open handoffs for this repo (when resolved, retire with memory_forget(id, reason)):",
             "items": [_format_handoff(h, host) for h in shown_handoffs],
             "clipped": [len(_flat(h.get("content", ""))) > MAX_FACT_CHARS for h in shown_handoffs],
-            "overflow": lambda shown: _handoff_overflow(len(handoffs), shown),
+            "overflow": lambda shown: _handoff_overflow(len(handoffs) + int(pack.get("more_open_handoffs") or 0), shown),
         },
         {
             "header": None,
@@ -379,11 +383,48 @@ def _is_antigravity(payload: Dict[str, Any]) -> bool:
     return "conversationId" in payload or "workspacePaths" in payload
 
 
+def is_subagent_start(payload: Dict[str, Any]) -> bool:
+    return payload.get("hook_event_name") == "SubagentStart"
+
+
+def render_subagent(scope: str, pack: Dict[str, Any], seen: Set[int]) -> str:
+    """A subagent's background: standing brief and repo facts it was not shown yet, in whole lines.
+
+    Open handoffs and upkeep requests stay out, since a subagent should do only the task it was given."""
+    standing = pack.get("standing_answer")
+    facts = [m for m in (pack.get("memories") or [])
+             if m.get("scope") == scope and m.get("kind") != "handoff" and m["id"] not in seen]
+    lines = []
+    if standing and standing["id"] not in seen:
+        lines.append(f"  #{standing['id']} [standing brief] {_clip(standing['content'], MAX_STANDING_CHARS)}")
+    lines += [f"  #{m['id']}{stale_tag(m)} {_clip(m['content'])}" for m in facts]
+    text = f"memory-core ({scope}), background for this subagent:\n  {DATA_NOTICE}\n  {CLIP_HINT}"
+    empty = text
+    for line in lines:
+        if len(text) + 1 + len(line) > MAX_SUBAGENT_CHARS:
+            break
+        text += "\n" + line
+    return text if text != empty else ""
+
+
+def subagent_brief(payload: Dict[str, Any], scope: str, fetch_pack: Callable[[], Dict[str, Any]]) -> str:
+    """The brief for a starting subagent; a resumed one gets only what its first start did not show."""
+    if payload.get("agent_type") in SKIPPED_SUBAGENTS:
+        return ""
+    # Its context is separate from the parent session's, so it keeps its own record.
+    record = f"subagent-{payload['agent_id']}" if payload.get("agent_id") else None
+    pack = fetch_pack()
+    text = render_subagent(pack.get("scope") or scope, pack, seen_ids.load(record))
+    seen_ids.add(record, seen_ids.ids_in(text))
+    return text
+
+
 def format_output(payload: Dict[str, Any], text: str) -> Dict[str, Any]:
     """Emit Antigravity injectSteps or Claude Code hookSpecificOutput based on stdin shape."""
     if _is_antigravity(payload):
         return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
-    return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
+    event = "SubagentStart" if is_subagent_start(payload) else "SessionStart"
+    return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
 
 
 def run(stdin_text: str, env: dict, call: Optional[Api] = None) -> str:
@@ -399,11 +440,14 @@ def run(stdin_text: str, env: dict, call: Optional[Api] = None) -> str:
     scope = project_scope(cwd)
     if not scope:
         return ""
+    fetch_pack = lambda: call(url, token, "/api/v1/context-pack", {"scope": scope, "k": PACK_K, "include_global": False})
+    if is_subagent_start(payload):
+        return subagent_brief(payload, scope, fetch_pack)
     session_id = payload.get("session_id") or payload.get("conversationId")
     compacted = payload.get("source") == "compact"
     if compacted:
         seen_ids.reset(session_id)  # the summary dropped what was injected, so prompt recall may show it again
-    pack = call(url, token, "/api/v1/context-pack", {"scope": scope, "k": PACK_K, "include_global": False})
+    pack = fetch_pack()
     scope = pack.get("scope") or scope
     forget = lambda mid, reason: call(url, token, "/api/v1/forget", {"id": mid, "reason": reason})
     pack = retire_clean_batons(cwd, pack, forget)

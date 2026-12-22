@@ -7,8 +7,9 @@ and each change is logged as a `reclassify` event, so the dashboard's changes li
 Git batons are skipped because they retire themselves, and so are handoffs younger than MIN_AGE_DAYS,
 handoffs anyone has ever changed back to `handoff`, and tasks already confirmed within RECHECK_DAYS
 (unless `--force` is passed).
-For a task whose text names the PR, commit, or file that would finish it, the report also prints a suggested
-`closes_when`. It is never attached automatically: a wrong condition would retire open work.
+For a task whose text names the PR, commit, or file that would finish it, triage also stores a suggested
+`closes_when` for the dashboard's review list. It takes effect only when someone accepts it there: a wrong
+condition would retire open work.
 
 Usage: python triage.py [--scope project:x] [--dry-run] [--force]
 Run it on the memory-core host (it opens data/memory.db directly), e.g. nightly from cron.
@@ -154,7 +155,9 @@ async def triage(db: LoggedDatabase, classify: Synthesize, scope: Optional[str] 
                     conditions = suggested_conditions(v["closes_when"], m["content"])
                     if conditions:
                         lines.append(f"suggest #{m['id']} [{m['scope']}]: closes_when={json.dumps(conditions)} "
-                                     f"(re-save with supersedes={m['id']} to attach it)")
+                                     "(accept it on the dashboard to attach it)")
+                        if not dry_run:
+                            db.suggest_closes_when(m["id"], conditions, scope=m["scope"])
             if kept_tasks and not dry_run:
                 db.record_triage_checked(kept_tasks, scope=scope)
     finally:

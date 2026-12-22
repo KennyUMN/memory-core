@@ -17,7 +17,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from config import HOST, PORT, TOKENS, RERANK_RRF_WEIGHT
 from embedder import EmbedderClient, EmbeddingError, CircuitOpenError, is_input_rejected
 from reranker import RerankerClient, RerankError, RERANK_CANDIDATES
-from database import BULK_KINDS, HANDOFF_KIND, clean_anchors, clean_closes_when, redact_secrets, SupersedeError
+from database import BULK_KINDS, HANDOFF_KIND, MAX_OPEN_HANDOFFS, clean_anchors, clean_closes_when, redact_secrets, SupersedeError
 from usage import CHANGES_DAYS, LoggedDatabase, current_agent, current_source, summarize_boost_rerank
 import os
 import skills
@@ -28,6 +28,9 @@ DERIVED_PROFILE_KEY = "active_projects"
 MAX_SOURCE_CHARS = 500
 PACK_EPISODES = 5
 PACK_TO_VERIFY = 3
+# hooks/prompt_recall.py gives up after 3 s, so its recalls keep the fused order once this much has passed.
+HOOK_RECALL_BUDGET = 2.5
+RERANK_FAIR_SECONDS = 1.5  # a reranker silent for this long counts as failing
 BACKFILL_INTERVAL = 60.0
 BACKFILL_BATCH_SIZE = 32
 DEFAULT_DELTA_LIMIT, MAX_DELTA_LIMIT = 50, 500
@@ -89,10 +92,27 @@ def blend_rrf_into_rerank(candidates: List[Dict[str, Any]], ranked: List[Tuple[i
     return [{**candidates[i], "rerank_score": round(score, 4)} for _, i, score in scored[:k]]
 
 
-async def recall_ranked(query: str, q_emb: Optional[List[float]], k: int, **filters: Any) -> List[Dict[str, Any]]:
+async def rerank_before(deadline: Optional[float], query: str, documents: List[str]) -> List[Tuple[int, float]]:
+    """Rerank, raising RerankError once time.perf_counter() passes the deadline (None waits for the client timeout).
+
+    A miss counts toward the reranker's circuit breaker only when the reranker itself had RERANK_FAIR_SECONDS:
+    then it is hanging, and later prompts should not wait for it. A shorter wait says nothing about its health."""
+    if deadline is None:
+        return await reranker.rerank(query, documents)
+    budget = max(0.0, deadline - time.perf_counter())
+    try:
+        return await asyncio.wait_for(reranker.rerank(query, documents), budget)
+    except asyncio.TimeoutError as exc:
+        if budget >= RERANK_FAIR_SECONDS:
+            reranker.record_failure()
+        raise RerankError("the caller's deadline passed") from exc
+
+
+async def recall_ranked(query: str, q_emb: Optional[List[float]], k: int, deadline: Optional[float] = None,
+                        **filters: Any) -> List[Dict[str, Any]]:
     """Hybrid recall, reordered by the cross-encoder reranker when it is configured and healthy.
 
-    Falls back to the fused RRF order when the reranker is off or fails."""
+    Falls back to the fused RRF order when the reranker is off, fails, or misses the deadline."""
     if not reranker.enabled:
         return await asyncio.to_thread(db.recall, query=query, query_embedding=q_emb, k=k, **filters)
     start = time.perf_counter()
@@ -106,7 +126,7 @@ async def recall_ranked(query: str, q_emb: Optional[List[float]], k: int, **filt
         promoted = {}
     boost_rerank = None
     try:
-        ranked = await reranker.rerank(query, [c["content"] for c in candidates])
+        ranked = await rerank_before(deadline, query, [c["content"] for c in candidates])
         results = blend_rrf_into_rerank(candidates, ranked, k)
         boost_rerank = summarize_boost_rerank(promoted, candidates, results, k)
     except RerankError as exc:
@@ -183,10 +203,14 @@ async def build_context_pack(scope: str, query: Optional[str], k: int,
     start = time.perf_counter()
     k = max(1, min(k, MAX_K))
     scope = await asyncio.to_thread(db.resolve_scope, scope)
-    handoffs = await asyncio.to_thread(db.open_handoffs, scope)
+    waiting = await asyncio.to_thread(db.open_handoffs, scope, None)
+    # Handoffs with close conditions go past the cap: the SessionStart hook can only close what it receives.
+    handoffs = waiting[:MAX_OPEN_HANDOFFS] + [h for h in waiting[MAX_OPEN_HANDOFFS:] if h["source"].get("closes_when")]
     handoff_ids = {h["id"] for h in handoffs}
     has_query = bool(query and query.strip())
     degraded: Dict[str, str] = {}
+    muted: List[int] = []
+    snoozed = set(await asyncio.to_thread(db.snoozed_handoffs)) if hasattr(db, "snoozed_handoffs") else set()
     if has_query:
         clean_q = redact_secrets(query[:MAX_QUERY_CHARS])
         q_emb = await embed_query_or_none(clean_q)
@@ -200,13 +224,21 @@ async def build_context_pack(scope: str, query: Optional[str], k: int,
         pack_ids = [h["id"] for h in handoffs if h["id"] not in recalled_ids]
         served = sum(len(h["content"]) for h in handoffs if h["id"] not in recalled_ids)
     else:
-        raw_memories = await asyncio.to_thread(db.recent, scope, None, k + len(handoffs), include_global)
-        memories = [m for m in raw_memories if m["id"] not in handoff_ids][:k]
+        # Handoffs cut from the list above or snoozed must not come back as plain recent memories.
+        hidden = {h["id"] for h in waiting} | snoozed
+        # Hooks fetch packs over REST; an agent that asks through MCP sees everything.
+        mutable = hasattr(db, "muted_ids") and current_source.get() != "mcp"
+        quiet = (await asyncio.to_thread(db.muted_ids)) - hidden if mutable else set()
+        raw_memories = await asyncio.to_thread(db.recent, scope, None, k + len(hidden) + len(quiet), include_global)
+        muted = [m["id"] for m in raw_memories if m["id"] in quiet]
+        hidden |= quiet
+        memories = [m for m in raw_memories if m["id"] not in hidden][:k]
         pack_ids = [h["id"] for h in handoffs] + [m["id"] for m in memories]
         served = sum(len(h["content"]) for h in handoffs) + sum(len(m["content"]) for m in memories)
 
     episodes = await asyncio.to_thread(db.recent, scope, ["episode"], PACK_EPISODES, include_global)
-    to_verify = await asyncio.to_thread(db.needs_check, scope, PACK_TO_VERIFY)
+    unchecked = await asyncio.to_thread(db.needs_check, scope, PACK_TO_VERIFY + len(snoozed), include_global=include_global)
+    to_verify = [m for m in unchecked if m["id"] not in snoozed][:PACK_TO_VERIFY]
     log_pack = getattr(db, "log_context_pack", None)
     if log_pack is not None and pack_ids:
         await asyncio.to_thread(
@@ -223,7 +255,9 @@ async def build_context_pack(scope: str, query: Optional[str], k: int,
         "scope": scope,
         "profile": await asyncio.to_thread(db.get_profile),
         "open_handoffs": handoffs,
+        "more_open_handoffs": len(waiting) - len(handoffs),
         "memories": memories,
+        "muted_memories": muted,
         "recent_episodes": episodes,
         "to_verify": to_verify,
         "standing_answer": await asyncio.to_thread(db.standing_answer, scope) if scope else None,
@@ -530,6 +564,7 @@ async def memory_context_pack(
     """One-call session bundle: profile, open_handoffs, top memories, and recent episodes for a scope.
     Call at session start and after context compaction instead of separate profile + recall calls.
     open_handoffs pins active kind='handoff' items for the scope; retire resolved ones with memory_forget.
+    more_open_handoffs counts the ones left out; list them with memory_recall(kinds=['handoff']).
     to_verify lists facts unchecked for 30+ days (confirm or retire them with memory_verify).
 
     Args:
@@ -623,6 +658,7 @@ class UsedRequest(BaseModel):
     session_id: Annotated[str, StringConstraints(max_length=128)] = ""
     injected_ids: Annotated[List[Annotated[int, Field(gt=0)]], Field(max_length=2 * MAX_USED_IDS)] = []
     injected_exposures: Annotated[List[InjectedExposure], Field(max_length=2 * MAX_USED_IDS)] = []
+    signal: Annotated[int, Field(ge=1, le=100)] = 1
 
 class VerifyRequest(BaseModel):
     id: int
@@ -631,6 +667,12 @@ class VerifyRequest(BaseModel):
 
 class ReclassifyRequest(BaseModel):
     kind: Literal["fact", "handoff", "decision", "procedure", "episode", "core"]
+
+class ClosesWhenRequest(BaseModel):
+    closes_when: List[CloseCondition] = Field(min_length=1, max_length=3)
+
+class SnoozeRequest(BaseModel):
+    days: int = Field(7, ge=0, le=90)
 
 class SkillSourceRequest(BaseModel):
     url: Annotated[str, StringConstraints(max_length=300)]
@@ -755,10 +797,11 @@ async def remember_api(req: RememberRequest, agent: str = Depends(verify_token))
 
 @app.post("/api/v1/recall")
 async def recall_api(req: RecallRequest, agent: str = Depends(verify_token)):
+    deadline = time.perf_counter() + HOOK_RECALL_BUDGET if current_source.get() == "hook" else None
     query = redact_secrets(req.query)
     scope = await asyncio.to_thread(db.resolve_scope, req.scope)
     q_emb = await embed_query_or_none(query)
-    results = await recall_ranked(query, q_emb, req.k, scope=scope, kinds=req.kinds,
+    results = await recall_ranked(query, q_emb, req.k, deadline, scope=scope, kinds=req.kinds,
                                   include_superseded=req.include_superseded)
     return await with_scope_hint({"results": results, "count": len(results), "scope": scope,
                                   "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope),
@@ -797,7 +840,8 @@ def used_api(req: UsedRequest, agent: str = Depends(verify_token)):
     """Record the memories a session acted on after they were injected into its context."""
     return {"logged": db.log_use(sorted(set(req.ids)), injected=req.injected, session_id=req.session_id,
                                  injected_ids=sorted(set(req.injected_ids)),
-                                 injected_exposures=[e.model_dump() for e in req.injected_exposures])}
+                                 injected_exposures=[e.model_dump() for e in req.injected_exposures],
+                                 signal=req.signal)}
 
 
 @app.post("/api/v1/forget")
@@ -828,13 +872,42 @@ def reclassify_api(memory_id: int, req: ReclassifyRequest, agent: str = Depends(
         raise HTTPException(status_code=404, detail=f"memory #{memory_id} is missing or retired")
     return out
 
+@app.post("/api/v1/memory/{memory_id}/closes-when")
+def closes_when_api(memory_id: int, req: ClosesWhenRequest, agent: str = Depends(verify_token)):
+    """Attach the conditions the caller saw, so a newer suggestion can never slip in unseen."""
+    try:
+        out = db.attach_closes_when(memory_id, [c.model_dump(exclude_none=True) for c in req.closes_when])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if out is None:
+        raise HTTPException(status_code=404, detail=f"memory #{memory_id} is missing or retired")
+    return out
+
+@app.post("/api/v1/memory/{memory_id}/snooze")
+def snooze_api(memory_id: int, req: SnoozeRequest, agent: str = Depends(verify_token)):
+    try:
+        out = db.snooze_handoff(memory_id, req.days)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if out is None:
+        raise HTTPException(status_code=404, detail=f"memory #{memory_id} is missing or retired")
+    return out
+
+@app.get("/api/v1/handoffs/review")
+def review_api(agent: str = Depends(verify_token)):
+    return db.review_queue()
+
 @app.get("/api/v1/browse")
 def browse_api(scope: Optional[str] = None, kind: Optional[str] = None, state: str = "active",
                q: Optional[str] = None, limit: int = 25, offset: int = 0, agent: str = Depends(verify_token)):
     page = db.browse(scope=db.resolve_scope(scope), kind=kind, state=state, q=q, limit=min(max(limit, 1), 200), offset=max(offset, 0))
     hits = db.hit_map()
     acted = db.acted_map() if hasattr(db, "acted_map") else {}
+    snoozed = db.snoozed_handoffs() if hasattr(db, "snoozed_handoffs") else {}
+    muted = db.muted_ids() if hasattr(db, "muted_ids") else set()
     for item in page["items"]:
+        item["muted"] = item["id"] in muted
+        item["snoozed_until"] = snoozed.get(item["id"])
         item.update(hits.get(item["id"], {"hits": 0, "last_recalled": None}))
         item.update(acted.get(item["id"], {"injected": 0, "used": 0}))
         item["acted_rate"] = round(item["used"] / item["injected"], 4) if item["injected"] else None

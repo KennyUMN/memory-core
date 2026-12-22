@@ -266,7 +266,11 @@ main { grid-area: main; min-width: 0; max-width: 76rem; padding: var(--sp-6) var
 .latest time { font: var(--t-xs) var(--font-mono); color: var(--ink-3); white-space: nowrap; }
 .more { margin-top: var(--sp-4); }
 .changes li { grid-template-columns: 5.75rem minmax(0, 1fr) auto auto; }
-.changes .why { color: var(--ink-3); font: var(--t-xs) var(--font-mono); }
+.review { margin-top: var(--sp-4); }
+.review li { grid-template-columns: 5.75rem minmax(0, 1fr) auto; }
+.review .acts { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+@media (max-width: 720px) { .review li { grid-template-columns: minmax(0, 1fr); } .review .acts { justify-content: flex-start; } }
+.review .why, .changes .why { color: var(--ink-3); font: var(--t-xs) var(--font-mono); }
 
 .stamp {
   display: inline-block; justify-self: start; padding: 4px 6px 3px; border: 1.5px solid currentColor; border-radius: 2px;
@@ -686,7 +690,7 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
       <div class="notice" hidden></div>
       <h2 class="sr">Ledger</h2>
       <p class="abstract slot" id="abstract"></p>
-      <section class="attention" aria-labelledby="attnTitle"><p class="attention-head" id="attnTitle">Needs you</p><div class="slot" id="attention"></div></section>
+      <section class="attention" aria-labelledby="attnTitle"><p class="attention-head" id="attnTitle">Needs you</p><div class="slot" id="attention"></div><div class="slot" id="review"></div></section>
       <dl class="figures slot" id="figures"></dl>
       <div class="ledger-hero">
         <div class="hero-side">
@@ -917,7 +921,7 @@ const $ = (id) => document.getElementById(id);
 const SVGNS = "http://www.w3.org/2000/svg";
 const VIEWS = ["ledger", "stacks", "chronicle", "recall", "log", "skills"];
 const TITLES = { ledger: "Ledger", stacks: "Stacks", chronicle: "Chronicle", recall: "Recall", log: "Log", skills: "Skills" };
-const TYPES = { recall: "recall", context_pack: "pack", search_docs: "docs", remember: "remember", verify: "verify", reclassify: "reclassify", triage_checked: "triage", forget: "forget", used: "used" };
+const TYPES = { recall: "recall", context_pack: "pack", search_docs: "docs", remember: "remember", verify: "verify", reclassify: "reclassify", triage_checked: "triage", closes_when_suggested: "suggest", closes_when_accepted: "accept", handoff_snoozed: "snooze", forget: "forget", used: "used" };
 const PAGE = 30, EV_PAGE = 40, LATEST_N = 6, AUTO_MS = 15000, CORPUS_CAP = 6000, ALIKE_MIN = 0.6, ALIKE_MAX_ITEMS = 600;
 
 const store = {
@@ -1075,6 +1079,9 @@ function actedEl(m) {
   const cls = "fresh " + (rate >= 0.5 ? "f-ok" : rate >= 0.2 ? "f-new" : "f-stale");
   return h("span", { class: cls, title: `Injected into sessions ${fmtN(m.injected)} times; the session acted on it ${fmtN(m.used || 0)} times` }, label);
 }
+function mutedEl(m) {
+  return m.muted ? h("span", { class: "fresh f-stale", title: "Left out of session briefs: shown in 8+ sessions in 60 days and used in none. Recall still finds it; marking it verified brings it back." }, "muted in briefs") : null;
+}
 function anchorLine(m) {
   const src = m && typeof m.source === "object" ? m.source : null;
   const anchors = src && Array.isArray(src.anchors) ? src.anchors : [];
@@ -1115,9 +1122,9 @@ function emptyP(text) { return h("p", { class: "empty" }, text); }
 
 const LOADERS = {
   async ledger() {
-    const [u, st, ev, health, ch] = await Promise.all([api(`/api/v1/usage?days=${S.days}`), api("/api/v1/stats"), api(`/api/v1/events?limit=${TOPO.EVENTS}`), embedderHealth(), api("/api/v1/changes?days=7")]);
+    const [u, st, ev, health, ch, review] = await Promise.all([api(`/api/v1/usage?days=${S.days}`), api("/api/v1/stats"), api(`/api/v1/events?limit=${TOPO.EVENTS}`), embedderHealth(), api("/api/v1/changes?days=7"), api("/api/v1/handoffs/review")]);
     const corpus = await corpusFresh(st);
-    return (first) => { renderLedger(u, st, ev, first); renderChanges(ch); renderAttention(st, u, corpus, health); renderBoostNote(health, u); renderTopo(corpus, ev.items || [], st); };
+    return (first) => { renderLedger(u, st, ev, first); renderChanges(ch); renderAttention(st, u, corpus, health); renderReview(review); renderBoostNote(health, u); renderTopo(corpus, ev.items || [], st); };
   },
   async stacks() {
     const corpus = await corpusFresh();
@@ -1286,6 +1293,51 @@ function renderAttention(st, u, corpus, health) {
     open ? null : h("p", { class: "all-clear" }, "Nothing needs you right now."),
     corpus.truncated ? h("p", { class: "fine" }, `Counted from the newest ${fmtN(corpus.items.length)} of ${fmtN(corpus.total)} cards.`) : null);
 }
+const REVIEW_SHOWN = 6, SNOOZE_DAYS = 7;
+function conditionText(conditions) {
+  return (conditions || []).map((c) => {
+    if (c.pr) return `PR ${c.repo || ""}#${c.pr} is merged`;
+    if (c.commit) return `commit ${c.commit} is on the default branch`;
+    return `${c.path} ${c.contains ? `contains “${c.contains}”` : "exists"} on the default branch`;
+  }).join(" and ");
+}
+// Handoffs that need a decision. A suggested condition does nothing until "Accept" sends back exactly what is shown.
+function renderReview(q) {
+  const items = q.items || [], snoozed = q.snoozed || [];
+  const btn = (label, title, id, path, body) => h("button", { type: "button", class: "btn small", title, "data-k": `rv-${label}-${id}`,
+    onclick: (e) => reviewAction(e.currentTarget, id, path, body) }, label);
+  const row = (m) => {
+    const why = [m.suggestion ? `suggested: close itself when ${conditionText(m.suggestion)}` : null,
+      m.ignored ? `shown in ${fmtN(m.injected)} sessions, never acted on` : null,
+      `open ${Math.floor(ageDays(m.valid_from))}d`].filter(Boolean).join(" · ");
+    return h("li", null, stamp("handoff", m.suggestion ? "suggest" : m.ignored ? "ignored" : "old"),
+      h("span", { class: "sum" }, `#${m.id} [${m.scope}] ${clip(m.content, 200)}`, h("br"), h("span", { class: "why" }, why)),
+      h("span", { class: "acts" },
+        m.suggestion ? btn("Accept", "Let this handoff close itself once the condition holds", m.id, `/api/v1/memory/${m.id}/closes-when`, { closes_when: m.suggestion }) : null,
+        btn("Close", "The work is done or dropped; Undo is under Changed on its own", m.id, "/api/v1/forget", { id: m.id, reason: "handoff resolved" }),
+        btn("Snooze", `Keep it out of startup briefs for ${SNOOZE_DAYS} days`, m.id, `/api/v1/memory/${m.id}/snooze`, { days: SNOOZE_DAYS })));
+  };
+  const asleep = (m) => h("li", null, stamp("other", "snoozed"),
+    h("span", { class: "sum" }, `#${m.id} [${m.scope}] ${clip(m.content, 120)}`, h("br"), h("span", { class: "why" }, `back ${fmtAbs(m.until)}`)),
+    h("span", { class: "acts" }, btn("Wake", "Put it back in startup briefs now", m.id, `/api/v1/memory/${m.id}/snooze`, { days: 0 })));
+  put($("review"),
+    items.length ? [h("p", { class: "sub-h" }, "Handoffs to review"), h("ol", { class: "latest review" }, items.slice(0, REVIEW_SHOWN).map(row))] : null,
+    items.length > REVIEW_SHOWN ? h("p", { class: "fine" }, `and ${fmtN(items.length - REVIEW_SHOWN)} more, shown as you clear these`) : null,
+    snoozed.length ? h("details", null, h("summary", { class: "fine" }, `${fmtN(snoozed.length)} snoozed`), h("ol", { class: "latest review" }, snoozed.map(asleep))) : null);
+}
+async function reviewAction(btn, id, path, body) {
+  btn.disabled = true;
+  try {
+    const r = await apiSend("POST", path, body);
+    if (r.retired === false) throw new Error("it was already retired");
+    S.corpusKey = null;
+    load();
+  } catch (err) {
+    if (err instanceof AuthError) { lock("Token rejected."); return; }
+    btn.disabled = false;
+    alert(`Could not update #${id}: ${err.message}`);
+  }
+}
 function focusStacks(focus) {
   $("fFocus").value = focus;
   $("fScope").value = "";
@@ -1416,6 +1468,9 @@ function summary(e) {
   if (e.type === "verify") return `${d.verified ? "Verified" : "Could not verify"} #${(e.result_ids || [])[0] ?? "?"}`;
   if (e.type === "reclassify") return `Reclassified #${(e.result_ids || [])[0] ?? "?"}: ${d.from || "?"} → ${d.to || "?"}`;
   if (e.type === "triage_checked") return `Confirmed ${fmtN(e.n_results ?? 0)} open ${plural(e.n_results, "task", "tasks")}`;
+  if (e.type === "closes_when_suggested") return `Suggested closing #${(e.result_ids || [])[0] ?? "?"} when ${conditionText(d.closes_when)}`;
+  if (e.type === "closes_when_accepted") return `#${(e.result_ids || [])[0] ?? "?"} closes itself when ${conditionText(d.closes_when)}`;
+  if (e.type === "handoff_snoozed") return `Snoozed #${(e.result_ids || [])[0] ?? "?"} until ${fmtAbs(d.until)}`;
   if (e.type === "forget") return `Retired #${(e.result_ids || [])[0] ?? "?"}${d.reason ? ": " + d.reason : ""}`;
   if (e.type === "remember") {
     const f = Array.isArray(d.facts) ? d.facts.length : d.facts ?? (e.result_ids || []).length;
@@ -2013,7 +2068,7 @@ function memRow(m, maxHits) {
     h("td", { class: "mono" }, timeEl(m.valid_from), h("small", null, m.created_by)),
     h("td", { class: "mono hits" }, hits ? `${fmtN(hits)}×` : "never", h("span", { class: "track" }, fill),
       m.last_recalled ? h("small", null, "last ", timeEl(m.last_recalled)) : null,
-      actedEl(m)),
+      actedEl(m), mutedEl(m)),
     h("td", { class: "mono" }, m.valid_to ? h("span", null, "retired ", timeEl(m.valid_to)) : freshEl(m) || "—"));
 }
 
@@ -2030,6 +2085,7 @@ function card(m, maxHits) {
       isBulk(m) || $("fScope").value === m.scope ? null : h("span", null, m.scope),
       freshEl(m),
       actedEl(m),
+      mutedEl(m),
       h("span", null, "by " + m.created_by),
       h("span", null, "written ", timeEl(m.valid_from)),
       h("span", { class: "heat" }, hits ? `returned ${hits}×` : "never returned"),

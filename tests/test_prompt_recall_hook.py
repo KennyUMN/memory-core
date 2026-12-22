@@ -71,6 +71,41 @@ def test_run_holds_marginal_stale_facts_out_of_injection(tmp_path, monkeypatch):
     assert hook.run(stdin(git_repo(tmp_path)), ENV, fake_call([stale_marginal])) == ""
 
 
+def anchored(anchor, **fields):
+    return {**RELEVANT, "scope": SCOPE, "source": {"anchors": [anchor]}, **fields}
+
+
+def test_facts_whose_anchor_moved_are_badged_and_clear_the_higher_gate(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
+    repo = git_repo(tmp_path)
+    (repo / "config.py").write_text("PORT = 9000\n")
+    (repo / "sub").mkdir()
+    moved = {"path": "config.py", "contains": "8420"}
+    facts = [anchored(moved, id=1), anchored(moved, id=2, rerank_score=0.6),
+             anchored({"path": "config.py", "contains": "9000"}, id=3, rerank_score=0.6)]
+    text = hook.run(stdin(repo / "sub"), ENV, fake_call(facts))
+    assert "#1 [project:demo] [anchor moved: config.py] Homeserver" in text
+    assert "#2" not in text and "#3 [project:demo] Homeserver" in text
+
+
+def test_relative_anchors_of_other_scopes_are_not_checked_here(tmp_path):
+    repo = git_repo(tmp_path)
+    (repo / "config.py").write_text("PORT = 9000\n")
+    relative = anchored({"path": "config.py", "contains": "8420"}, scope="global")
+    absolute = anchored({"path": str(repo / "config.py"), "contains": "8420"}, scope="global")
+    tags = [f["anchor_tag"] for f in hook.tag_moved_anchors([relative, absolute], SCOPE, str(repo))]
+    assert tags == ["", f" [anchor moved: {repo / 'config.py'}]"]
+
+
+def test_resume_prompt_badges_a_moved_anchor(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
+    repo = git_repo(tmp_path)
+    (repo / "config.py").write_text("PORT = 9000\n")
+    fact = {**RECENT, "source": {"anchors": [{"path": "config.py", "contains": "8420"}]}}
+    text = hook.run(stdin(repo, prompt="lanjut"), ENV, no_recall, FakeBrowse([fact]))
+    assert "#29 [fact] [anchor moved: config.py] memory_get" in text
+
+
 def test_run_injects_confident_facts_as_data(tmp_path, monkeypatch):
     monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
     calls = []
@@ -198,6 +233,14 @@ def test_resume_prompt_injects_open_handoffs_and_newest_memories_once(tmp_path, 
     assert text.index("Newest memories") < text.index("#29 [fact] memory_get")
     assert text.count("#30") == 1
     assert hook.run(stdin(tmp_path / "demo", prompt="continue"), ENV, no_recall, browse) == ""
+
+
+def test_resume_prompt_leaves_out_snoozed_handoffs_and_muted_facts(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
+    browse = FakeBrowse([{**HANDOFF, "snoozed_until": "2999-01-01T00:00:00+00:00"}, RECENT,
+                         {**RECENT, "id": 28, "muted": True}])
+    text = hook.run(stdin(git_repo(tmp_path), prompt="lanjut"), ENV, no_recall, browse)
+    assert "#30" not in text and "#28" not in text and "#29" in text
 
 
 def test_resume_prompt_is_silent_when_the_repo_holds_nothing(tmp_path, monkeypatch):
