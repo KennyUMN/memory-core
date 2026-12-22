@@ -9,7 +9,7 @@ import logging
 import re
 import time
 import httpx
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
@@ -17,7 +17,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from config import HOST, PORT, TOKENS, RERANK_RRF_WEIGHT
 from embedder import EmbedderClient, EmbeddingError, CircuitOpenError, is_input_rejected
 from reranker import RerankerClient, RerankError, RERANK_CANDIDATES
-from database import BULK_KINDS, clean_anchors, redact_secrets, SupersedeError
+from database import BULK_KINDS, HANDOFF_KIND, clean_anchors, clean_closes_when, redact_secrets, SupersedeError
 from usage import CHANGES_DAYS, LoggedDatabase, current_agent, current_source, summarize_boost_rerank
 import os
 import skills
@@ -148,6 +148,28 @@ def anchor_list(anchors: Optional[List[Anchor]]) -> Optional[List[Dict[str, str]
     """Normalized anchors for the memories.source column; ValueError becomes a ToolError/422 at the edges."""
     cleaned = clean_anchors([a.model_dump(exclude_none=True) for a in anchors] if anchors else None)
     return cleaned or None
+
+
+class CloseCondition(BaseModel):
+    """One of {pr, repo?}, {commit}, or {path, contains?}; database.clean_closes_when checks the combination."""
+    model_config = ConfigDict(extra="forbid")
+
+    pr: Optional[StrictInt] = None
+    repo: Optional[str] = None
+    commit: Optional[str] = None
+    path: Optional[str] = None
+    contains: Optional[str] = None
+
+
+def remember_source(source: Optional[str], anchors: Optional[List[Anchor]],
+                    closes_when: Optional[List[CloseCondition]], kind: str) -> Optional[Dict[str, Any]]:
+    """The memories.source value of a remember call; ValueError becomes a ToolError/422 at the edges."""
+    conditions = clean_closes_when([c.model_dump(exclude_none=True) for c in closes_when] if closes_when else None)
+    if conditions and kind != HANDOFF_KIND:
+        raise ValueError(f"closes_when only applies to kind='{HANDOFF_KIND}'")
+    cleaned_anchors = anchor_list(anchors)
+    return {**(source_ref(source) or {}), **({"anchors": cleaned_anchors} if cleaned_anchors else {}),
+            **({"closes_when": conditions} if conditions else {})} or None
 
 
 def with_conflict_hint(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -366,13 +388,15 @@ async def memory_remember(
     tags: Optional[List[str]] = None,
     agent_id: Optional[str] = None,
     source: Optional[str] = None,
-    anchors: Optional[List[Anchor]] = None
+    anchors: Optional[List[Anchor]] = None,
+    closes_when: Optional[List[CloseCondition]] = None
 ) -> Dict[str, Any]:
     """Remember one or more atomic, standalone facts, handoffs, or procedures.
     Duplicates at similarity >= 0.90 in the same scope are skipped (not inserted) and reported. Redacts secrets automatically.
     Returns conflict_candidates when active memories in the same scope score 0.62-0.89 similarity so outdated facts can be retired.
     Use kind='handoff' only for unfinished follow-ups that still need action; store merged PR summaries, settled decisions,
-    and gotchas as 'fact', 'decision', or 'procedure'.
+    and gotchas as 'fact', 'decision', or 'procedure'. Give a handoff closes_when whenever a merged PR, a landed commit,
+    or a file change would finish it, so it retires itself.
 
     Args:
         facts: List of short standalone sentences (one fact per string)
@@ -385,6 +409,12 @@ async def memory_remember(
         anchors: Files the facts describe, as {path, contains?} (path relative to the repo or absolute;
             contains is a substring the file must still hold). The SessionStart hook rechecks them
             locally and auto-verifies the fact while they hold. At most 3.
+        closes_when: For kind='handoff' only: conditions that together mean the work is done, each one of
+            {pr, repo?} (PR merged; repo is owner/name, default this repo), {commit} (sha is in the default
+            branch), or {path, contains?} (file on the default branch, path from the repo root). The
+            SessionStart hook retires the handoff once all hold. Each must be false now, and they must cover
+            all of the work: omit closes_when if anything would remain, such as a deploy or a manual check.
+            Applies to every fact in the call. To add it to an existing handoff, re-save with supersedes. At most 3.
     """
     if not facts:
         return {"saved_ids": [], "near_duplicates": [], "conflict_candidates": [], "count": 0}
@@ -392,7 +422,7 @@ async def memory_remember(
     if too_long:
         raise ToolError(f"facts {too_long} exceed {MAX_FACT_CHARS} characters; split them into atomic facts")
     try:
-        cleaned_anchors = anchor_list(anchors)
+        source_data = remember_source(source, anchors, closes_when, kind)
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
 
@@ -413,7 +443,7 @@ async def memory_remember(
         scope=scope,
         supersedes=supersedes,
         tags=tags,
-        source={**(source_ref(source) or {}), **({"anchors": cleaned_anchors} if cleaned_anchors else {})} or None,
+        source=source_data,
         created_by=mcp_author(agent_id)
     )
     if embedding_failed:
@@ -548,6 +578,7 @@ class RememberRequest(BaseModel):
     tags: Optional[List[str]] = None
     source: Optional[Annotated[str, StringConstraints(max_length=MAX_SOURCE_CHARS)]] = None
     anchors: Optional[List[Anchor]] = Field(default=None, max_length=3)
+    closes_when: Optional[List[CloseCondition]] = Field(default=None, max_length=3)
     dedup: bool = True
 
 class RecallRequest(BaseModel):
@@ -716,10 +747,9 @@ async def save_facts(facts: List[str], *, kind: str, scope: str, source: Optiona
 @app.post("/api/v1/remember")
 async def remember_api(req: RememberRequest, agent: str = Depends(verify_token)):
     try:
-        cleaned_anchors = anchor_list(req.anchors)
+        source = remember_source(req.source, req.anchors, req.closes_when, req.kind)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    source = {**(source_ref(req.source) or {}), **({"anchors": cleaned_anchors} if cleaned_anchors else {})} or None
     return await save_facts(req.facts, kind=req.kind, scope=req.scope, source=source,
                             created_by=agent, supersedes=req.supersedes, tags=req.tags, dedup=req.dedup)
 

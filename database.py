@@ -5,6 +5,7 @@ import re
 import logging
 from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
+from pathlib import PurePosixPath
 from typing import List, Dict, Any, Iterator, Optional, Sequence, Tuple
 import array
 import math
@@ -70,6 +71,50 @@ def clean_anchors(raw: Any) -> List[Dict[str, str]]:
             raise ValueError(f"anchor contains must be 1-{MAX_ANCHOR_CONTAINS_CHARS} characters")
         out.append({"path": path.strip(), **({"contains": contains} if contains else {})})
     return out
+
+
+# Close conditions (source.closes_when) let the SessionStart hook retire a handoff once all of them
+# hold on the repo's default branch: {pr, repo?}, {commit}, or {path, contains?}.
+MAX_CLOSE_CONDITIONS = 3
+CLOSE_CONDITION_EXTRAS = {"pr": {"repo"}, "commit": set(), "path": {"contains"}}
+COMMIT_SHA = re.compile(r"[0-9a-f]{7,40}")
+GITHUB_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+")
+# hooks/closes_when.py starts its retire reasons with this; restore() reads it to make an Undo stick.
+CLOSES_WHEN_REASON = "closes_when met: "
+
+
+def _clean_condition(raw: Any) -> Dict[str, Any]:
+    kinds = set(raw) & set(CLOSE_CONDITION_EXTRAS) if isinstance(raw, dict) else set()
+    if len(kinds) != 1 or set(raw) - kinds - CLOSE_CONDITION_EXTRAS[min(kinds)]:
+        raise ValueError("each closes_when condition must be {pr, repo?}, {commit}, or {path, contains?}")
+    if "pr" in raw:
+        pr, repo = raw["pr"], raw.get("repo")
+        if not isinstance(pr, int) or isinstance(pr, bool) or pr < 1:
+            raise ValueError("closes_when pr must be a pull request number")
+        if repo is not None and (not isinstance(repo, str) or not GITHUB_REPO.fullmatch(repo)):
+            raise ValueError("closes_when repo must look like owner/name")
+        return {"pr": pr, **({"repo": repo} if repo else {})}
+    if "commit" in raw:
+        sha = raw["commit"].strip().lower() if isinstance(raw["commit"], str) else ""
+        if not COMMIT_SHA.fullmatch(sha):
+            raise ValueError("closes_when commit must be a 7-40 character hex sha")
+        return {"commit": sha}
+    [anchor] = clean_anchors([raw])
+    path = PurePosixPath(anchor["path"])
+    if path.is_absolute() or ".." in path.parts or path.parts[:1] in ((), ("~",)):
+        raise ValueError("closes_when path must be relative to the repo root")
+    return {**anchor, "path": str(path)}
+
+
+def clean_closes_when(raw: Any) -> List[Dict[str, Any]]:
+    """Validate source.closes_when from a remember call; returns the normalized list ([] when absent)."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > MAX_CLOSE_CONDITIONS:
+        raise ValueError(f"closes_when must be a list of at most {MAX_CLOSE_CONDITIONS} conditions")
+    return [_clean_condition(condition) for condition in raw]
+
+
 # Reciprocal Rank Fusion. Vector ranks weigh double: on a 36-query eval
 # (eval_recall.py) this raised MRR from 0.878 to 0.897 over equal weights.
 RRF_K = 60
@@ -411,6 +456,11 @@ class MemoryDatabase:
         anchors = clean_anchors(clean_source.pop("anchors", None))
         if anchors:
             clean_source["anchors"] = anchors
+        closes_when = clean_closes_when(clean_source.pop("closes_when", None))
+        if closes_when:
+            if kind != HANDOFF_KIND:
+                raise ValueError(f"closes_when only applies to kind='{HANDOFF_KIND}'")
+            clean_source["closes_when"] = closes_when
         tags_str = json.dumps(clean_tags)
         source_str = json.dumps(clean_source)
         saved_ids = []
@@ -693,13 +743,20 @@ class MemoryDatabase:
             return cur.rowcount > 0
 
     def restore(self, memory_id: int) -> Optional[str]:
-        """Bring a retired memory back; returns the reason it had been retired, or None if it was not retired."""
+        """Bring a retired memory back; returns the reason it had been retired, or None if it was not retired.
+
+        A handoff its close conditions retired comes back without them, since they still hold and the
+        next session start would retire it again."""
         with self._get_conn() as conn:
-            row = conn.execute("SELECT retired_reason FROM memories WHERE id = ? AND valid_to IS NOT NULL",
+            row = conn.execute("SELECT retired_reason, source FROM memories WHERE id = ? AND valid_to IS NOT NULL",
                                (memory_id,)).fetchone()
             if row is None:
                 return None
-            conn.execute("UPDATE memories SET valid_to = NULL, retired_reason = NULL WHERE id = ?", (memory_id,))
+            source = row["source"]
+            if (row["retired_reason"] or "").startswith(CLOSES_WHEN_REASON):
+                source = json.dumps({k: v for k, v in json.loads(source or "{}").items() if k != "closes_when"})
+            conn.execute("UPDATE memories SET valid_to = NULL, retired_reason = NULL, source = ? WHERE id = ?",
+                         (source, memory_id))
             return row["retired_reason"] or ""
 
     def verify(self, memory_id: int, note: str = "") -> bool:

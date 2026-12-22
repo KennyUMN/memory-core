@@ -161,3 +161,22 @@ def test_confirmed_tasks_are_cached_for_recheck_days_and_force_bypasses(tmp_path
     with db._get_conn() as conn:
         conn.execute("UPDATE events SET ts = ? WHERE type = 'triage_checked'", (stale_ts,))
     assert [m["id"] for m in triage.candidates(db, SCOPE)] == [todo]
+
+
+def test_suggests_only_conditions_written_in_the_handoff_and_attaches_nothing(tmp_path):
+    db = LoggedDatabase(tmp_path / "t.db")
+    pr = handoff(db, "Open: merge PR #22 for the escrow flow.")
+    path = handoff(db, "Open: add RETRIES to src/a.py.")
+    invented = handoff(db, "Open: merge PR #220 once reviewed.")
+    malformed = handoff(db, "Open: land abc1234 on main.")
+    reply = json.dumps([
+        {"id": pr, "verdict": "task", "why": "unmerged", "closes_when": [{"pr": 22}]},
+        {"id": path, "verdict": "task", "why": "open", "closes_when": [{"path": "src/a.py", "contains": "RETRIES"}]},
+        {"id": invented, "verdict": "task", "why": "open", "closes_when": [{"pr": 22}]},
+        {"id": malformed, "verdict": "task", "why": "open", "closes_when": [{"commit": "abc1234", "pr": 1}]},
+    ])
+    suggested = [line for line in run(db, FakeModel(reply=reply)) if line.startswith("suggest")]
+    assert len(suggested) == 2
+    assert f'suggest #{pr} [{SCOPE}]: closes_when=[{{"pr": 22}}] (re-save with supersedes={pr} to attach it)' in suggested
+    assert any(line.startswith(f"suggest #{path} ") for line in suggested)
+    assert all("closes_when" not in h["source"] for h in db.open_handoffs(SCOPE))

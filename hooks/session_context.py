@@ -6,7 +6,8 @@ compact startup brief containing open cross-agent handoffs, top repo memories, f
 30-day check (memory_verify), and look-alike scopes when the repo's own scope is empty. Git batons
 (git_baton.py) this checkout left on its current branch are retired instead of shown once that
 branch is clean and pushed, and any baton whose commit already landed in the remote default branch
-is retired too. Prints nothing when nothing needs attention.
+is retired too. A handoff saved with close conditions (closes_when.py) is retired once they all hold.
+Prints nothing when nothing needs attention.
 
 Stdlib only. It never fails the session: every error ends in a quiet exit 0.
 """
@@ -15,12 +16,14 @@ import math
 import os
 import subprocess
 import sys
+import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import closes_when  # noqa: E402
 import git_baton  # noqa: E402
 import seen_ids  # noqa: E402
 
@@ -323,6 +326,22 @@ def verify_anchored(cwd: str, pack: Dict[str, Any], verify: Callable[[int, str],
     return {**pack, "to_verify": kept}
 
 
+def _retire_resolved(pack: Dict[str, Any], reason_for: Callable[[Dict[str, Any]], Optional[str]],
+                     forget: Callable[[int, str], Any]) -> Dict[str, Any]:
+    """The pack without the open handoffs reason_for resolves, retiring each with that reason."""
+    kept = []
+    for h in pack.get("open_handoffs") or []:
+        reason = reason_for(h)
+        if reason is None:
+            kept.append(h)
+            continue
+        try:
+            forget(h["id"], reason)
+        except OSError:  # unreachable server: keep showing the handoff rather than hide it unretired
+            kept.append(h)
+    return {**pack, "open_handoffs": kept}
+
+
 def retire_clean_batons(cwd: str, pack: Dict[str, Any], forget: Callable[[int, str], Any]) -> Dict[str, Any]:
     """The pack without resolved git batons, retiring each: this branch's once it is clean and pushed,
     and any baton whose commit already landed in the remote default branch."""
@@ -331,17 +350,20 @@ def retire_clean_batons(cwd: str, pack: Dict[str, Any], forget: Callable[[int, s
         return pack
     state = git_baton.git_state(cwd)
     ref = git_baton.default_branch_ref(cwd)
-    kept = []
-    for h in handoffs:
-        reason = _retire_reason(cwd, h, state, ref)
-        if reason is None:
-            kept.append(h)
-            continue
-        try:
-            forget(h["id"], reason)
-        except OSError:  # unreachable server: keep showing the baton rather than hide it unretired
-            kept.append(h)
-    return {**pack, "open_handoffs": kept}
+    return _retire_resolved(pack, lambda h: _retire_reason(cwd, h, state, ref), forget)
+
+
+def retire_met_handoffs(cwd: str, scope: str, pack: Dict[str, Any], forget: Callable[[int, str], Any]) -> Dict[str, Any]:
+    """The pack without this repo's handoffs whose close conditions all hold, retiring each with its proof."""
+    conditional = [h for h in pack.get("open_handoffs") or []
+                   if h.get("scope") in (None, scope) and closes_when.conditions_of(h)]
+    if not conditional:
+        return pack
+    deadline = time.monotonic() + closes_when.CHECK_BUDGET
+    ref = git_baton.default_branch_ref(cwd)
+    merged = closes_when.merged_pulls(cwd, conditional)
+    reasons = {h["id"]: closes_when.met_reason(cwd, h, ref, merged, deadline) for h in conditional}
+    return _retire_resolved(pack, lambda h: reasons.get(h["id"]), forget)
 
 
 def _extract_cwd(payload: Dict[str, Any]) -> Optional[str]:
@@ -383,7 +405,9 @@ def run(stdin_text: str, env: dict, call: Optional[Api] = None) -> str:
         seen_ids.reset(session_id)  # the summary dropped what was injected, so prompt recall may show it again
     pack = call(url, token, "/api/v1/context-pack", {"scope": scope, "k": PACK_K, "include_global": False})
     scope = pack.get("scope") or scope
-    pack = retire_clean_batons(cwd, pack, lambda mid, reason: call(url, token, "/api/v1/forget", {"id": mid, "reason": reason}))
+    forget = lambda mid, reason: call(url, token, "/api/v1/forget", {"id": mid, "reason": reason})
+    pack = retire_clean_batons(cwd, pack, forget)
+    pack = retire_met_handoffs(cwd, scope, pack, forget)
     pack = verify_anchored(
         cwd, pack,
         lambda mid, note: call(url, token, "/api/v1/verify", {"id": mid, "ok": True, "note": note}),
