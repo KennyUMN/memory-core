@@ -1,5 +1,5 @@
 import asyncio
-from typing import Annotated, List, Optional, Dict, Any, Tuple
+from typing import Annotated, List, Literal, Optional, Dict, Any, Tuple
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header, HTTPException, Request, Depends, status
 from fastapi.responses import JSONResponse, HTMLResponse, Response, FileResponse
@@ -9,16 +9,25 @@ import logging
 import re
 import time
 import httpx
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, StringConstraints
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
-from config import HOST, PORT, TOKENS
+from config import HOST, PORT, TOKENS, RERANK_RRF_WEIGHT
 from embedder import EmbedderClient, EmbeddingError, CircuitOpenError, is_input_rejected
 from reranker import RerankerClient, RerankError, RERANK_CANDIDATES
-from database import BULK_KINDS, redact_secrets, SupersedeError
-from usage import CHANGES_DAYS, LoggedDatabase, current_agent, current_source
+from database import (
+    BULK_KINDS,
+    HANDOFF_KIND,
+    MAX_OPEN_HANDOFFS,
+    SupersedeError,
+    clean_anchors,
+    clean_closes_when,
+    normalize_anchor_path,
+    redact_secrets,
+)
+from usage import CHANGES_DAYS, LoggedDatabase, current_agent, current_source, summarize_boost_rerank
 import os
 import skills
 
@@ -28,9 +37,13 @@ DERIVED_PROFILE_KEY = "active_projects"
 MAX_SOURCE_CHARS = 500
 PACK_EPISODES = 5
 PACK_TO_VERIFY = 3
+# hooks/prompt_recall.py gives up after 3 s, so its recalls keep the fused order once this much has passed.
+HOOK_RECALL_BUDGET = 2.5
+RERANK_FAIR_SECONDS = 1.5  # a reranker silent for this long counts as failing
 BACKFILL_INTERVAL = 60.0
 BACKFILL_BATCH_SIZE = 32
 DEFAULT_DELTA_LIMIT, MAX_DELTA_LIMIT = 50, 500
+MAX_GET_IDS = 50
 MAX_CHANGES_DAYS = 90
 CONFLICT_HINT = (
     "Similar active memories exist in this scope; if your new fact replaces or "
@@ -70,23 +83,67 @@ def degraded_flag(q_emb: Optional[List[float]]) -> Dict[str, str]:
     return {} if q_emb is not None else {"degraded": "bm25_only"}
 
 
-async def recall_ranked(query: str, q_emb: Optional[List[float]], k: int, **filters: Any) -> List[Dict[str, Any]]:
+def blend_rrf_into_rerank(candidates: List[Dict[str, Any]], ranked: List[Tuple[int, float]], k: int) -> List[Dict[str, Any]]:
+    """Order by relevance plus a capped share of RRF, keeping rerank_score itself pure.
+
+    Candidates arrive in boosted RRF order, where rrf_score carries the acted-scope boost and
+    the verified trust bonus; sorting by relevance alone discarded both whenever the reranker
+    was on. Normalizing by the top candidate bounds the RRF term to RERANK_RRF_WEIGHT, so a
+    clear relevance margin still wins and the bonuses only decide near-ties. rerank_score
+    stays the raw cross-encoder score because the prompt hook gates injection on it.
+    """
+    top_rrf = max((c.get("rrf_score", 0.0) for c in candidates), default=0.0)
+    scored = [
+        (score + RERANK_RRF_WEIGHT * (candidates[i].get("rrf_score", 0.0) / top_rrf if top_rrf > 0 else 0.0), i, score)
+        for i, score in ranked
+    ]
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [{**candidates[i], "rerank_score": round(score, 4)} for _, i, score in scored[:k]]
+
+
+async def rerank_before(deadline: Optional[float], query: str, documents: List[str]) -> List[Tuple[int, float]]:
+    """Rerank, raising RerankError once time.perf_counter() passes the deadline (None waits for the client timeout).
+
+    A miss counts toward the reranker's circuit breaker only when the reranker itself had RERANK_FAIR_SECONDS:
+    then it is hanging, and later prompts should not wait for it. A shorter wait says nothing about its health."""
+    if deadline is None:
+        return await reranker.rerank(query, documents)
+    budget = max(0.0, deadline - time.perf_counter())
+    try:
+        return await asyncio.wait_for(reranker.rerank(query, documents), budget)
+    except asyncio.TimeoutError as exc:
+        if budget >= RERANK_FAIR_SECONDS:
+            reranker.record_failure()
+        raise RerankError("the caller's deadline passed") from exc
+
+
+async def recall_ranked(query: str, q_emb: Optional[List[float]], k: int, deadline: Optional[float] = None,
+                        **filters: Any) -> List[Dict[str, Any]]:
     """Hybrid recall, reordered by the cross-encoder reranker when it is configured and healthy.
 
-    Falls back to the fused RRF order when the reranker is off or fails."""
+    Falls back to the fused RRF order when the reranker is off, fails, or misses the deadline."""
     if not reranker.enabled:
         return await asyncio.to_thread(db.recall, query=query, query_embedding=q_emb, k=k, **filters)
     start = time.perf_counter()
-    candidates = await asyncio.to_thread(db.recall_candidates, query=query, query_embedding=q_emb,
-                                         k=max(k, RERANK_CANDIDATES), **filters)
+    with_promotions = getattr(db, "recall_candidates_with_promotions", None)
+    if with_promotions:
+        candidates, promoted = await asyncio.to_thread(
+            with_promotions, query=query, query_embedding=q_emb, k=max(k, RERANK_CANDIDATES), **filters)
+    else:
+        candidates = await asyncio.to_thread(db.recall_candidates, query=query, query_embedding=q_emb,
+                                             k=max(k, RERANK_CANDIDATES), **filters)
+        promoted = {}
+    boost_rerank = None
     try:
-        ranked = await reranker.rerank(query, [c["content"] for c in candidates])
-        results = [{**candidates[i], "rerank_score": round(score, 4)} for i, score in ranked[:k]]
+        ranked = await rerank_before(deadline, query, [c["content"] for c in candidates])
+        results = blend_rrf_into_rerank(candidates, ranked, k)
+        boost_rerank = summarize_boost_rerank(promoted, candidates, results, k)
     except RerankError as exc:
         log.warning("rerank unavailable, keeping RRF order: %s", exc)
         results = candidates[:k]
     await asyncio.to_thread(db.log_recall, results, query=query, query_embedding=q_emb, k=k,
-                            latency_ms=(time.perf_counter() - start) * 1000, **filters)
+                            latency_ms=(time.perf_counter() - start) * 1000,
+                            boost_rerank=boost_rerank, **filters)
     return results
 
 
@@ -111,6 +168,39 @@ def source_ref(source: Optional[str]) -> Optional[Dict[str, str]]:
     return {"ref": source.strip()[:MAX_SOURCE_CHARS]}
 
 
+class Anchor(BaseModel):
+    path: Annotated[str, StringConstraints(min_length=1, max_length=500)]
+    contains: Optional[Annotated[str, StringConstraints(min_length=1, max_length=200)]] = None
+
+
+def anchor_list(anchors: Optional[List[Anchor]]) -> Optional[List[Dict[str, str]]]:
+    """Normalized anchors for the memories.source column; ValueError becomes a ToolError/422 at the edges."""
+    cleaned = clean_anchors([a.model_dump(exclude_none=True) for a in anchors] if anchors else None)
+    return cleaned or None
+
+
+class CloseCondition(BaseModel):
+    """One of {pr, repo?}, {commit}, or {path, contains?}; database.clean_closes_when checks the combination."""
+    model_config = ConfigDict(extra="forbid")
+
+    pr: Optional[StrictInt] = None
+    repo: Optional[str] = None
+    commit: Optional[str] = None
+    path: Optional[str] = None
+    contains: Optional[str] = None
+
+
+def remember_source(source: Optional[str], anchors: Optional[List[Anchor]],
+                    closes_when: Optional[List[CloseCondition]], kind: str) -> Optional[Dict[str, Any]]:
+    """The memories.source value of a remember call; ValueError becomes a ToolError/422 at the edges."""
+    conditions = clean_closes_when([c.model_dump(exclude_none=True) for c in closes_when] if closes_when else None)
+    if conditions and kind != HANDOFF_KIND:
+        raise ValueError(f"closes_when only applies to kind='{HANDOFF_KIND}'")
+    cleaned_anchors = anchor_list(anchors)
+    return {**(source_ref(source) or {}), **({"anchors": cleaned_anchors} if cleaned_anchors else {}),
+            **({"closes_when": conditions} if conditions else {})} or None
+
+
 def with_conflict_hint(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Attach a retirement nudge only when same-scope conflict candidates surfaced."""
     return {**payload, "conflict_hint": CONFLICT_HINT} if payload.get("conflict_candidates") else payload
@@ -122,10 +212,14 @@ async def build_context_pack(scope: str, query: Optional[str], k: int,
     start = time.perf_counter()
     k = max(1, min(k, MAX_K))
     scope = await asyncio.to_thread(db.resolve_scope, scope)
-    handoffs = await asyncio.to_thread(db.open_handoffs, scope)
+    waiting = await asyncio.to_thread(db.open_handoffs, scope, None)
+    # Handoffs with close conditions go past the cap: the SessionStart hook can only close what it receives.
+    handoffs = waiting[:MAX_OPEN_HANDOFFS] + [h for h in waiting[MAX_OPEN_HANDOFFS:] if h["source"].get("closes_when")]
     handoff_ids = {h["id"] for h in handoffs}
     has_query = bool(query and query.strip())
     degraded: Dict[str, str] = {}
+    muted: List[int] = []
+    snoozed = set(await asyncio.to_thread(db.snoozed_handoffs)) if hasattr(db, "snoozed_handoffs") else set()
     if has_query:
         clean_q = redact_secrets(query[:MAX_QUERY_CHARS])
         q_emb = await embed_query_or_none(clean_q)
@@ -139,13 +233,21 @@ async def build_context_pack(scope: str, query: Optional[str], k: int,
         pack_ids = [h["id"] for h in handoffs if h["id"] not in recalled_ids]
         served = sum(len(h["content"]) for h in handoffs if h["id"] not in recalled_ids)
     else:
-        raw_memories = await asyncio.to_thread(db.recent, scope, None, k + len(handoffs), include_global)
-        memories = [m for m in raw_memories if m["id"] not in handoff_ids][:k]
+        # Handoffs cut from the list above or snoozed must not come back as plain recent memories.
+        hidden = {h["id"] for h in waiting} | snoozed
+        # Hooks fetch packs over REST; an agent that asks through MCP sees everything.
+        mutable = hasattr(db, "muted_ids") and current_source.get() != "mcp"
+        quiet = (await asyncio.to_thread(db.muted_ids)) - hidden if mutable else set()
+        raw_memories = await asyncio.to_thread(db.recent, scope, None, k + len(hidden) + len(quiet), include_global)
+        muted = [m["id"] for m in raw_memories if m["id"] in quiet]
+        hidden |= quiet
+        memories = [m for m in raw_memories if m["id"] not in hidden][:k]
         pack_ids = [h["id"] for h in handoffs] + [m["id"] for m in memories]
         served = sum(len(h["content"]) for h in handoffs) + sum(len(m["content"]) for m in memories)
 
     episodes = await asyncio.to_thread(db.recent, scope, ["episode"], PACK_EPISODES, include_global)
-    to_verify = await asyncio.to_thread(db.needs_check, scope, PACK_TO_VERIFY)
+    unchecked = await asyncio.to_thread(db.needs_check, scope, PACK_TO_VERIFY + len(snoozed), include_global=include_global)
+    to_verify = [m for m in unchecked if m["id"] not in snoozed][:PACK_TO_VERIFY]
     log_pack = getattr(db, "log_context_pack", None)
     if log_pack is not None and pack_ids:
         await asyncio.to_thread(
@@ -162,9 +264,12 @@ async def build_context_pack(scope: str, query: Optional[str], k: int,
         "scope": scope,
         "profile": await asyncio.to_thread(db.get_profile),
         "open_handoffs": handoffs,
+        "more_open_handoffs": len(waiting) - len(handoffs),
         "memories": memories,
+        "muted_memories": muted,
         "recent_episodes": episodes,
         "to_verify": to_verify,
+        "standing_answer": await asyncio.to_thread(db.standing_answer, scope) if scope else None,
         "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope),
         **degraded,
     }, scope)
@@ -325,26 +430,44 @@ async def memory_remember(
     supersedes: Optional[int] = None,
     tags: Optional[List[str]] = None,
     agent_id: Optional[str] = None,
-    source: Optional[str] = None
+    source: Optional[str] = None,
+    anchors: Optional[List[Anchor]] = None,
+    closes_when: Optional[List[CloseCondition]] = None
 ) -> Dict[str, Any]:
     """Remember one or more atomic, standalone facts, handoffs, or procedures.
     Duplicates at similarity >= 0.90 in the same scope are skipped (not inserted) and reported. Redacts secrets automatically.
     Returns conflict_candidates when active memories in the same scope score 0.62-0.89 similarity so outdated facts can be retired.
-    
+    Use kind='handoff' only for unfinished follow-ups that still need action; store merged PR summaries, settled decisions,
+    and gotchas as 'fact', 'decision', or 'procedure'. Give a handoff closes_when whenever a merged PR, a landed commit,
+    or a file change would finish it, so it retires itself.
+
     Args:
         facts: List of short standalone sentences (one fact per string)
-        kind: Kind of memory ('fact', 'handoff', 'procedure', 'episode', 'core')
+        kind: Kind of memory ('fact', 'decision', 'procedure', 'episode', 'core', or 'handoff' for unfinished follow-ups only)
         scope: Context scope ('global', 'project:<name>', etc.)
         supersedes: Optional ID of an older fact being replaced
         tags: Optional category tags
         agent_id: Identifier of the agent writing this memory
         source: Where the fact came from (URL, file path, commit, or "user said"), kept as provenance
+        anchors: Files the facts describe, as {path, contains?} (path relative to the repo or absolute;
+            contains is a substring the file must still hold). The SessionStart hook rechecks them
+            locally and auto-verifies the fact while they hold. At most 3.
+        closes_when: For kind='handoff' only: conditions that together mean the work is done, each one of
+            {pr, repo?} (PR merged; repo is owner/name, default this repo), {commit} (sha is in the default
+            branch), or {path, contains?} (file on the default branch, path from the repo root). The
+            SessionStart hook retires the handoff once all hold. Each must be false now, and they must cover
+            all of the work: omit closes_when if anything would remain, such as a deploy or a manual check.
+            Applies to every fact in the call. To add it to an existing handoff, re-save with supersedes. At most 3.
     """
     if not facts:
         return {"saved_ids": [], "near_duplicates": [], "conflict_candidates": [], "count": 0}
     too_long = [i for i, f in enumerate(facts[:MAX_FACTS]) if len(f) > MAX_FACT_CHARS]
     if too_long:
         raise ToolError(f"facts {too_long} exceed {MAX_FACT_CHARS} characters; split them into atomic facts")
+    try:
+        source_data = remember_source(source, anchors, closes_when, kind)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
 
     facts = [redact_secrets(f) for f in facts[:MAX_FACTS]]
     embedding_failed = False
@@ -363,7 +486,7 @@ async def memory_remember(
         scope=scope,
         supersedes=supersedes,
         tags=tags,
-        source=source_ref(source),
+        source=source_data,
         created_by=mcp_author(agent_id)
     )
     if embedding_failed:
@@ -396,7 +519,7 @@ def memory_verify(id: int, ok: bool = True, note: str = "") -> Dict[str, Any]:
 
 def verify_memory(memory_id: int, ok: bool, note: str) -> Dict[str, Any]:
     if ok:
-        return {"id": memory_id, "verified": db.verify(memory_id)}
+        return {"id": memory_id, "verified": db.verify(memory_id, note)}
     reason = f"failed verification: {note}" if note else "failed verification"
     return {"id": memory_id, "retired": db.forget(memory_id, reason), "reason": reason}
 
@@ -450,6 +573,7 @@ async def memory_context_pack(
     """One-call session bundle: profile, open_handoffs, top memories, and recent episodes for a scope.
     Call at session start and after context compaction instead of separate profile + recall calls.
     open_handoffs pins active kind='handoff' items for the scope; retire resolved ones with memory_forget.
+    more_open_handoffs counts the ones left out; list them with memory_recall(kinds=['handoff']).
     to_verify lists facts unchecked for 30+ days (confirm or retire them with memory_verify).
 
     Args:
@@ -475,6 +599,18 @@ def memory_delta(since: str, scope: str = "all", limit: int = DEFAULT_DELTA_LIMI
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
 
+@mcp.tool()
+def memory_get(ids: List[int]) -> Dict[str, Any]:
+    """Full text of memories by id, e.g. the #ids in a startup brief whose lines end in [~N tok].
+    Retired memories come back with valid_to and retired_reason set; unknown ids are listed under missing.
+
+    Args:
+        ids: Memory ids to fetch (1 to 50)
+    """
+    if not 1 <= len(ids) <= MAX_GET_IDS:
+        raise ToolError(f"ids must hold 1 to {MAX_GET_IDS} memory ids")
+    return db.get_many(ids)
+
 
 # --- REST API & Pydantic Schemas ---
 
@@ -485,6 +621,8 @@ class RememberRequest(BaseModel):
     supersedes: Optional[int] = None
     tags: Optional[List[str]] = None
     source: Optional[Annotated[str, StringConstraints(max_length=MAX_SOURCE_CHARS)]] = None
+    anchors: Optional[List[Anchor]] = Field(default=None, max_length=3)
+    closes_when: Optional[List[CloseCondition]] = Field(default=None, max_length=3)
     dedup: bool = True
 
 class RecallRequest(BaseModel):
@@ -493,6 +631,7 @@ class RecallRequest(BaseModel):
     kinds: Optional[List[str]] = None
     k: int = Field(8, ge=1, le=MAX_K)
     include_superseded: bool = False
+    include_global: bool = True
 
 class ContextPackRequest(BaseModel):
     scope: str = "global"
@@ -517,15 +656,38 @@ class RestoreRequest(BaseModel):
 
 MAX_USED_IDS = 100
 
+class InjectedExposure(BaseModel):
+    id: Annotated[int, Field(gt=0)]
+    channel: Literal["session_start", "prompt_recall", "file_recall", "resume", "unknown"]
+    rank: Annotated[int, Field(ge=1, le=1000)]
+    at: Optional[AwareDatetime] = None
+
+
 class UsedRequest(BaseModel):
     ids: Annotated[List[Annotated[int, Field(gt=0)]], Field(max_length=MAX_USED_IDS)]
     injected: Annotated[int, Field(ge=0, le=10_000)]
     session_id: Annotated[str, StringConstraints(max_length=128)] = ""
+    injected_ids: Annotated[List[Annotated[int, Field(gt=0)]], Field(max_length=2 * MAX_USED_IDS)] = []
+    injected_exposures: Annotated[List[InjectedExposure], Field(max_length=2 * MAX_USED_IDS)] = []
+    signal: Annotated[int, Field(ge=1, le=100)] = 1
 
 class VerifyRequest(BaseModel):
     id: int
     ok: bool = True
     note: Annotated[str, StringConstraints(max_length=MAX_SOURCE_CHARS)] = ""
+
+class ReclassifyRequest(BaseModel):
+    kind: Literal["fact", "handoff", "decision", "procedure", "episode", "core"]
+
+class ClosesWhenRequest(BaseModel):
+    closes_when: List[CloseCondition] = Field(min_length=1, max_length=3)
+
+class SnoozeRequest(BaseModel):
+    days: int = Field(7, ge=0, le=90)
+
+class ConflictDismissRequest(BaseModel):
+    older_id: Annotated[int, Field(gt=0)]
+    newer_id: Annotated[int, Field(gt=0)]
 
 class SkillSourceRequest(BaseModel):
     url: Annotated[str, StringConstraints(max_length=300)]
@@ -567,8 +729,8 @@ async def embedding_unavailable(_: Request, exc: Exception):
 async def supersede_conflict(_: Request, exc: SupersedeError):
     return JSONResponse({"detail": str(exc)}, status_code=409)
 
-# Callers may label automatic traffic so usage stats can tell it apart from deliberate agent calls.
-TRAFFIC_SOURCES = {"hook"}
+# Callers may label automatic traffic (hooks, benchmark runs) so usage stats can tell it apart from deliberate agent calls.
+TRAFFIC_SOURCES = {"hook", "eval"}
 
 
 async def verify_token(authorization: Optional[str] = Header(None),
@@ -592,8 +754,10 @@ async def verify_token(authorization: Optional[str] = Header(None),
 def health():
     """Liveness plus search quality: "degraded" means recall is running on keywords alone."""
     embedding = embedder.status()
+    cache_status = getattr(db, "acted_cache_status", None)
     return {"status": "ok" if embedding["ok"] else "degraded", "service": "memory-core",
-            "embedder": embedding, "pending_embeddings": db.pending_embeddings()}
+            "embedder": embedding, "pending_embeddings": db.pending_embeddings(),
+            "acted_cache": cache_status() if cache_status else {"boosted_scopes": []}}
 
 @app.get("/api/v1/profile")
 def get_profile_api(agent: str = Depends(verify_token)):
@@ -639,16 +803,22 @@ async def save_facts(facts: List[str], *, kind: str, scope: str, source: Optiona
 
 @app.post("/api/v1/remember")
 async def remember_api(req: RememberRequest, agent: str = Depends(verify_token)):
-    return await save_facts(req.facts, kind=req.kind, scope=req.scope, source=source_ref(req.source),
+    try:
+        source = remember_source(req.source, req.anchors, req.closes_when, req.kind)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return await save_facts(req.facts, kind=req.kind, scope=req.scope, source=source,
                             created_by=agent, supersedes=req.supersedes, tags=req.tags, dedup=req.dedup)
 
 @app.post("/api/v1/recall")
 async def recall_api(req: RecallRequest, agent: str = Depends(verify_token)):
+    deadline = time.perf_counter() + HOOK_RECALL_BUDGET if current_source.get() == "hook" else None
     query = redact_secrets(req.query)
     scope = await asyncio.to_thread(db.resolve_scope, req.scope)
     q_emb = await embed_query_or_none(query)
-    results = await recall_ranked(query, q_emb, req.k, scope=scope, kinds=req.kinds,
-                                  include_superseded=req.include_superseded)
+    results = await recall_ranked(query, q_emb, req.k, deadline, scope=scope, kinds=req.kinds,
+                                  include_superseded=req.include_superseded,
+                                  include_global=req.include_global)
     return await with_scope_hint({"results": results, "count": len(results), "scope": scope,
                                   "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope),
                                   **degraded_flag(q_emb)},
@@ -684,7 +854,10 @@ def restore_api(req: RestoreRequest, agent: str = Depends(verify_token)):
 @app.post("/api/v1/used")
 def used_api(req: UsedRequest, agent: str = Depends(verify_token)):
     """Record the memories a session acted on after they were injected into its context."""
-    return {"logged": db.log_use(sorted(set(req.ids)), injected=req.injected, session_id=req.session_id)}
+    return {"logged": db.log_use(sorted(set(req.ids)), injected=req.injected, session_id=req.session_id,
+                                 injected_ids=sorted(set(req.injected_ids)),
+                                 injected_exposures=[e.model_dump(mode="json", exclude_none=True) for e in req.injected_exposures],
+                                 signal=req.signal)}
 
 
 @app.post("/api/v1/forget")
@@ -704,13 +877,73 @@ def merge_scopes_api(req: ScopeMergeRequest, agent: str = Depends(verify_token))
 def verify_api(req: VerifyRequest, agent: str = Depends(verify_token)):
     return verify_memory(req.id, req.ok, req.note)
 
+
+@app.post("/api/v1/memory/{memory_id}/kind")
+def reclassify_api(memory_id: int, req: ReclassifyRequest, agent: str = Depends(verify_token)):
+    try:
+        out = db.reclassify(memory_id, req.kind)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if out is None:
+        raise HTTPException(status_code=404, detail=f"memory #{memory_id} is missing or retired")
+    return out
+
+@app.post("/api/v1/memory/{memory_id}/closes-when")
+def closes_when_api(memory_id: int, req: ClosesWhenRequest, agent: str = Depends(verify_token)):
+    """Attach the conditions the caller saw, so a newer suggestion can never slip in unseen."""
+    try:
+        out = db.attach_closes_when(memory_id, [c.model_dump(exclude_none=True) for c in req.closes_when])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if out is None:
+        raise HTTPException(status_code=404, detail=f"memory #{memory_id} is missing or retired")
+    return out
+
+@app.post("/api/v1/memory/{memory_id}/snooze")
+def snooze_api(memory_id: int, req: SnoozeRequest, agent: str = Depends(verify_token)):
+    try:
+        out = db.snooze_handoff(memory_id, req.days)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if out is None:
+        raise HTTPException(status_code=404, detail=f"memory #{memory_id} is missing or retired")
+    return out
+
+@app.get("/api/v1/handoffs/review")
+def review_api(agent: str = Depends(verify_token)):
+    return db.review_queue()
+
+@app.post("/api/v1/conflicts/dismiss")
+def dismiss_conflict_api(req: ConflictDismissRequest, agent: str = Depends(verify_token)):
+    try:
+        db.dismiss_conflict(req.older_id, req.newer_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"dismissed": True, "older_id": min(req.older_id, req.newer_id),
+            "newer_id": max(req.older_id, req.newer_id)}
+
+@app.get("/api/v1/anchors")
+def anchors_api(scope: str, path: str, limit: int = 5, agent: str = Depends(verify_token)):
+    resolved = db.resolve_scope(scope)
+    norm = normalize_anchor_path(path)
+    muted = db.muted_ids() if (current_source.get() == "hook" and hasattr(db, "muted_ids")) else ()
+    results = db.by_anchor(resolved, norm, limit=min(max(limit, 1), 20), exclude_ids=muted)
+    return {"scope": resolved, "path": norm, "results": results, "count": len(results)}
+
 @app.get("/api/v1/browse")
 def browse_api(scope: Optional[str] = None, kind: Optional[str] = None, state: str = "active",
                q: Optional[str] = None, limit: int = 25, offset: int = 0, agent: str = Depends(verify_token)):
     page = db.browse(scope=db.resolve_scope(scope), kind=kind, state=state, q=q, limit=min(max(limit, 1), 200), offset=max(offset, 0))
     hits = db.hit_map()
+    acted = db.acted_map() if hasattr(db, "acted_map") else {}
+    snoozed = db.snoozed_handoffs() if hasattr(db, "snoozed_handoffs") else {}
+    muted = db.muted_ids() if hasattr(db, "muted_ids") else set()
     for item in page["items"]:
+        item["muted"] = item["id"] in muted
+        item["snoozed_until"] = snoozed.get(item["id"])
         item.update(hits.get(item["id"], {"hits": 0, "last_recalled": None}))
+        item.update(acted.get(item["id"], {"injected": 0, "used": 0}))
+        item["acted_rate"] = round(item["used"] / item["injected"], 4) if item["injected"] else None
     return page
 
 

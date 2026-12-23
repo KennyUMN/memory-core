@@ -1,64 +1,51 @@
 """Offline retrieval eval for memory-core recall.
 
-Each case pairs a natural query with a substring that a relevant memory must contain.
+Each case (see load_cases) pairs a natural query with a substring that a relevant memory must contain.
 Reports hit@1, hit@5 and MRR for vector-only, BM25-only and RRF variants, plus the
-cosine-similarity spread of relevant vs. irrelevant memories.
+cosine-similarity spread of relevant vs. irrelevant memories. When a reranker key is
+configured it also scores pure rerank and RRF-blended variants (see BLEND_WEIGHTS) over
+the production RRF pool, so RERANK_RRF_WEIGHT can be tuned against hit@1/MRR offline.
 
 Usage: venv/bin/python eval_recall.py
 """
 import asyncio
+import json
+import os
 import re
 import sqlite3
 import statistics
 import time
+from pathlib import Path
+from typing import Callable, Dict, List, Tuple
 
-from config import DB_PATH
+from config import BASE_DIR, DB_PATH
 from database import MemoryDatabase, cosine_similarity, vector_from_blob
 from embedder import EmbedderClient
+from reranker import RerankerClient, RERANK_CANDIDATES
 
-CASES = [
-    ("homeserver tailscale IP address", "Tailscale 100.69.70.66"),
-    ("kenapa numpy crash di server", "NumPy 2.x crash"),
-    ("port berapa memory-core jalan", "port 8420"),
-    ("embedding model yang dipakai memory-core", "qwen3-embedding-0.6b dari API"),
-    ("apakah memory-core otomatis nyimpen memori", "tidak menangkap otomatis"),
-    ("where is the admin token for memory-core stored", "Token admin tersimpan"),
-    ("which port does BandarTracker backend use", "BandarTracker runs as a backend"),
-    ("caddy reverse proxy bandar domain", "Caddy routes bandar.home"),
-    ("how do I open the bili dashboard", "bili-dashboard"),
-    ("rtk hook disabled when", "rtk PreToolUse hook skips"),
-    ("my linkedin profile link", "linkedin.com/in/kenny-sembiring"),
-    ("personal website url", "kennyvws.my.id"),
-    ("startup decision pricing model", "global self-serve SaaS"),
-    ("can I get paid in dollars from Indonesia", "Polar and Creem"),
-    ("best marketplace to sell scrapers for first revenue", "Apify Store (pay-per-event"),
-    ("tokopedia scraper actor test result", "tokopedia-search"),
-    ("whisper slow on apify container threads", "faster-whisper with the default cpu_threads"),
-    ("instagram reel audio without login", "DASH manifest"),
-    ("published apify actors", "went public on the Apify Store"),
-    ("deadline tugas akhir proposal dan poster", "due Wednesday 25 November 2026"),
-    ("nama lengkap untuk dokumen akademik", "Kenny Valent Winalda Sembiring"),
-    ("nomor induk mahasiswa", "NIM is"),
-    ("siapa dosen pembimbing skripsi", "Winarno"),
-    ("which billion-context image version runs on the homeserver", "bili-local:0.1.216"),
-    ("gemini cli can't run shell commands headless", "cannot execute shell commands headless"),
-    ("remove debug bridge from iOS app", "skill: ios-clean |"),
-    ("save my progress so I can resume later", "skill: context-save |"),
-    ("bloom and depth of field effects in three.js", "skill: threejs-postprocessing |"),
-    ("reverse engineer router firmware for vulnerabilities", "skill: firmware-pentest |"),
-    ("analyze a suspicious binary and write YARA rules", "skill: malware-analysis |"),
-    ("improve search engine ranking of my site", "skill: seo |"),
-    ("reproducible dev environment with nix", "skill: flox-environments |"),
-    ("check router config before deploying", "skill: network-config-validation |"),
-    ("animation jank optimize gsap", "skill: gsap-performance |"),
-    ("spring boot unit tests with mockito", "skill: springboot-tdd |"),
-    ("prove it works before saying done", "skill: verification-before-completion |"),
-]
+# Cases pair a natural query with a substring that a relevant memory must contain. They match
+# real memories, so the real list lives in the gitignored eval_cases.json (or $EVAL_CASES);
+# eval_cases.example.json holds the shape and a few non-personal cases.
+CASES_PATH = Path(os.getenv("EVAL_CASES", BASE_DIR / "eval_cases.json"))
+
+
+def load_cases(path: Path = CASES_PATH) -> List[Tuple[str, str]]:
+    if not path.exists():
+        path = BASE_DIR / "eval_cases.example.json"
+    return [(c["query"], c["needle"]) for c in json.loads(path.read_text())]
+
+
+CASES = load_cases()
 VARIANTS = {"vector": (1.0, 0.0), "bm25": (0.0, 1.0), "rrf_1_1": (1.0, 1.0),
             "rrf_2_1": (2.0, 1.0), "rrf_1_2": (1.0, 2.0)}
 RRF_K = 60
 MISS_RANK = 1000
 TOP_N = 50
+# The production pool sends the top 20 RRF candidates to the reranker; the blend adds
+# weight * (rrf / top rrf), exactly as server.blend_rrf_into_rerank. 0 and 0.05 bracket
+# pure relevance and today's configured weight; wider weights show the flip threshold.
+BLEND_WEIGHTS = (0.0, 0.05, 0.25, 1.0, 2.0)
+PROD_WEIGHTS = (2.0, 1.0)  # RRF_VECTOR_WEIGHT / RRF_BM25_WEIGHT in database.py
 
 
 def rank_lists(conn, query, q_emb):
@@ -74,17 +61,74 @@ def rank_lists(conn, query, q_emb):
     return content, dict(sims), v_rank, f_rank
 
 
-def fused(v_rank, f_rank, wv, wf):
+def fused_scores(v_rank, f_rank, wv, wf):
     ids = set(v_rank) | set(f_rank)
-    score = {m: wv / (RRF_K + v_rank.get(m, MISS_RANK)) + wf / (RRF_K + f_rank.get(m, MISS_RANK)) for m in ids}
-    return sorted(ids, key=lambda m: score[m], reverse=True)
+    return {m: wv / (RRF_K + v_rank.get(m, MISS_RANK)) + wf / (RRF_K + f_rank.get(m, MISS_RANK)) for m in ids}
+
+
+def fused(v_rank, f_rank, wv, wf):
+    return sorted(fused_scores(v_rank, f_rank, wv, wf), key=lambda m: fused_scores(v_rank, f_rank, wv, wf)[m], reverse=True)
+
+
+def blend_order(rrf_scores: Dict[int, float], ranked: List[Tuple[int, float]], weight: float) -> List[int]:
+    """Ids ordered by relevance + weight * (rrf / top rrf), mirroring server.blend_rrf_into_rerank.
+
+    ranked holds (index into RRF-ordered candidates, relevance_score); rrf_scores maps
+    memory id -> fused score over the same pool.
+    """
+    top = max(rrf_scores.values(), default=0.0)
+    scored = [(score + weight * (rrf_scores.get(mid, 0.0) / top if top > 0 else 0.0), mid)
+              for mid, score in ranked]
+    return [mid for _, mid in sorted(scored, key=lambda x: x[0], reverse=True)]
+
+
+def gold_rank(order: List[int], gold) -> int:
+    return next((i + 1 for i, m in enumerate(order) if m in gold), MISS_RANK)
+
+
+async def rank_with_rerank(query, content, rrf_scores, gold, rerank_fn=None, weights=BLEND_WEIGHTS):
+    """Gold rank (1-based, MISS_RANK if absent) per rerank/blend variant over the RRF pool.
+
+    rerank_fn is the client's rerank(query, documents) returning (index, score) pairs into
+    the RRF-ordered pool; None returns no variants. Pool order must match rrf_scores order.
+    """
+    if rerank_fn is None:
+        return {}
+    pool = sorted(rrf_scores, key=lambda m: rrf_scores[m], reverse=True)[:RERANK_CANDIDATES]
+    ranked = await rerank_fn(query, [content[m] for m in pool])
+    pool_ranked = [(pool[i], score) for i, score in ranked]
+    pure = [mid for mid, _ in sorted(pool_ranked, key=lambda x: x[1], reverse=True)]
+    variants = {"rerank": gold_rank(pure, gold)}
+    for w in weights:
+        name = f"blend_w{w:g}" if w != 0.0 else "blend_w0"
+        variants[name] = gold_rank(blend_order(rrf_scores, pool_ranked, w), gold)
+    return variants
+
+
+def report(stats, n):
+    print(f"cases: {n}")
+    print(f"{'variant':12} hit@1  hit@5  MRR")
+    for name, ranks in stats.items():
+        if not ranks:
+            continue
+        h1 = sum(r == 1 for r in ranks if r) / n
+        h5 = sum(r <= 5 for r in ranks if r) / n
+        mrr = sum(1 / r for r in ranks if r) / n
+        print(f"{name:12} {h1:.2f}   {h5:.2f}   {mrr:.3f}")
 
 
 async def main():
     emb = EmbedderClient()
+    reranker = RerankerClient()
+    use_rerank = reranker.enabled
     conn = sqlite3.connect(DB_PATH)
+    n_mem = conn.execute("SELECT COUNT(*) FROM memories WHERE valid_to IS NULL").fetchone()[0]
+    if n_mem == 0:
+        print(f"!! no active memories in {DB_PATH}; eval needs a populated DB (see eval_compare export)")
     stats = {name: [] for name in VARIANTS}
+    rerank_stats = {}
     gold_sims, best_other_sims, all_sims = [], [], []
+    q = None
     for query, needle in CASES:
         q = await emb.embed_query(query)
         content, sims, v_rank, f_rank = rank_lists(conn, query, q)
@@ -99,22 +143,28 @@ async def main():
             order = fused(v_rank, f_rank, wv, wf)
             rank = next((i + 1 for i, m in enumerate(order) if m in gold), None)
             stats[name].append(rank)
+        if use_rerank:
+            rrf_scores = fused_scores(v_rank, f_rank, *PROD_WEIGHTS)
+            for name, rank in (await rank_with_rerank(query, content, rrf_scores, gold, reranker.rerank)).items():
+                rerank_stats.setdefault(name, []).append(rank)
     n = len(gold_sims)
-    print(f"cases: {n}")
-    print(f"{'variant':10} hit@1  hit@5  MRR")
-    for name, ranks in stats.items():
-        h1 = sum(r == 1 for r in ranks if r) / n
-        h5 = sum(r <= 5 for r in ranks if r) / n
-        mrr = sum(1 / r for r in ranks if r) / n
-        print(f"{name:10} {h1:.2f}   {h5:.2f}   {mrr:.3f}")
-    print(f"cosine  relevant: mean {statistics.mean(gold_sims):.3f} min {min(gold_sims):.3f} max {max(gold_sims):.3f}")
-    print(f"cosine  best irrelevant: mean {statistics.mean(best_other_sims):.3f}")
-    print(f"cosine  all memories: mean {statistics.mean(all_sims):.3f} median {statistics.median(all_sims):.3f}")
-    db = MemoryDatabase()
-    t0 = time.perf_counter()
-    db.recall(query=CASES[0][0], query_embedding=q, scope="all", k=8)
-    print(f"db.recall latency (no embedding call): {(time.perf_counter() - t0) * 1000:.0f} ms")
+    report(stats, n)
+    if rerank_stats:
+        print(f"--- rerank pool (top {RERANK_CANDIDATES} prod RRF, blend = relevance + w * rrf/top_rrf) ---")
+        report(rerank_stats, n)
+    else:
+        print("--- rerank variants skipped: no reranker key configured (OPENROUTER_API_KEY) ---")
+    if gold_sims:
+        print(f"cosine  relevant: mean {statistics.mean(gold_sims):.3f} min {min(gold_sims):.3f} max {max(gold_sims):.3f}")
+        print(f"cosine  best irrelevant: mean {statistics.mean(best_other_sims):.3f}")
+        print(f"cosine  all memories: mean {statistics.mean(all_sims):.3f} median {statistics.median(all_sims):.3f}")
+    if n_mem and q is not None:
+        db = MemoryDatabase()
+        t0 = time.perf_counter()
+        db.recall(query=CASES[0][0], query_embedding=q, scope="all", k=8)
+        print(f"db.recall latency (no embedding call): {(time.perf_counter() - t0) * 1000:.0f} ms")
     await emb.aclose()
+    await reranker.aclose()
 
 
 if __name__ == "__main__":

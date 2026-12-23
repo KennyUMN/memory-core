@@ -42,6 +42,7 @@ class FakeDatabase:
         self.missing: List[Tuple[int, str]] = []
         self.profiles: Dict[str, str] = {}
         self.forget_calls: List[Tuple[int, str]] = []
+        self.verify_notes: List[Tuple[int, str]] = []
 
     def newest_in_scope(self, scope: Optional[str] = None) -> Optional[str]:
         return None
@@ -72,6 +73,7 @@ class FakeDatabase:
             "scope": scope,
             "supersedes": supersedes,
             "tags": tags,
+            "source": source,
             "created_by": created_by,
             "current_agent": current_agent.get(),
             "current_source": current_source.get(),
@@ -103,6 +105,7 @@ class FakeDatabase:
         k: int = 8,
         include_superseded: bool = False,
         exclude_kinds: Optional[Tuple[str, ...]] = None,
+        include_global: bool = True,
     ) -> List[Dict[str, Any]]:
         self.recall_calls.append({
             "query": query,
@@ -111,10 +114,37 @@ class FakeDatabase:
             "kinds": kinds,
             "k": k,
             "exclude_kinds": exclude_kinds,
+            "include_global": include_global,
             "current_agent": current_agent.get(),
             "current_source": current_source.get(),
         })
         return [{"id": 1, "content": "recalled fact", "rrf_score": 0.8}]
+
+    def recall_candidates(self, query, query_embedding, scope="global", kinds=None, k=8,
+                          include_superseded=False, exclude_kinds=None, include_global=True):
+        """Candidate pool for the reranked path; records the call like recall() does."""
+        self.recall_calls.append({
+            "query": query,
+            "query_embedding": query_embedding,
+            "scope": scope,
+            "kinds": kinds,
+            "k": k,
+            "exclude_kinds": exclude_kinds,
+            "include_global": include_global,
+            "current_agent": current_agent.get(),
+            "current_source": current_source.get(),
+        })
+        return [{"id": 1, "content": "recalled fact", "rrf_score": 0.8}]
+
+    def log_recall(self, results, **kwargs):
+        self.logged_recall = {"results": results, **kwargs}
+
+    def acted_cache_status(self) -> Dict[str, Any]:
+        return {"boosted_scopes": ["project:x"], "boosted_rates": {"project:x": 0.77},
+                "nearest_miss": {"injections": {"scope": "project:y", "detail": "18/20 injections"},
+                                 "rate": {"scope": "project:z", "detail": "0.58 acted rate"}},
+                "rates_cached_at": "2026-12-07T00:00:00+00:00",
+                "newest_used_at": "2026-12-07T00:00:00+00:00"}
 
     def search_docs(
         self,
@@ -153,11 +183,17 @@ class FakeDatabase:
         self.forget_calls.append((memory_id, reason))
         return True
 
+    def verify(self, memory_id: int, note: str = "") -> bool:
+        self.verify_notes.append((memory_id, note))
+        return True
+
 
 @pytest.fixture
 def fake_db(monkeypatch):
     db = FakeDatabase()
     monkeypatch.setattr(server, "db", db)
+    # Tests must not depend on a developer's OPENROUTER_API_KEY: reranked-path tests opt in.
+    monkeypatch.setattr(server.reranker, "api_key", "")
     return db
 
 
@@ -208,6 +244,41 @@ async def test_remember_api_when_embedder_succeeds(fake_db, monkeypatch):
     assert data["saved_ids"] == [1, 2]
     assert data.get("embedding_pending") is None or data.get("embedding_pending") is False
     assert fake_db.remember_calls[0]["embeddings"] == dummy_vecs
+
+
+async def test_remember_api_stores_anchors_in_source(fake_db, monkeypatch):
+    monkeypatch.setattr(server.embedder, "embed_passages", lambda texts: asyncio.sleep(0, [[0.1] * 1024]))
+
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/api/v1/remember",
+            json={"facts": ["memory-core runs on port 8420"], "scope": "project:test",
+                  "source": "config.py", "anchors": [{"path": "config.py", "contains": "8420"}]},
+            headers=AUTH_HEADER,
+        )
+    assert resp.status_code == 200
+    assert fake_db.remember_calls[-1]["source"] == {
+        "ref": "config.py", "anchors": [{"path": "config.py", "contains": "8420"}]}
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/api/v1/remember",
+            json={"facts": ["bad anchor fact"], "anchors": [{"path": "a.py"}, {"path": "b.py"},
+                                                             {"path": "c.py"}, {"path": "d.py"}]},
+            headers=AUTH_HEADER,
+        )
+    assert resp.status_code == 422
+
+
+async def test_verify_api_passes_the_note_through(fake_db):
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post("/api/v1/verify",
+                                 json={"id": 7, "ok": True, "note": "anchor check passed"},
+                                 headers=AUTH_HEADER)
+    assert resp.status_code == 200 and resp.json()["verified"] is True
+    assert fake_db.verify_notes == [(7, "anchor check passed")]
 
 
 async def test_mcp_memory_remember_when_embedder_fails(fake_db, monkeypatch):
@@ -330,11 +401,11 @@ async def test_recall_source_header_labels_hook_traffic_and_ignores_unknown_valu
     monkeypatch.setattr(server.embedder, "embed_query", no_embedding)
     transport = ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        for value in ("hook", "dashboard-admin", None):
+        for value in ("hook", "eval", "dashboard-admin", None):
             headers = {**AUTH_HEADER, **({"X-Memory-Source": value} if value else {})}
             resp = await client.post("/api/v1/recall", json={"query": "q"}, headers=headers)
             assert resp.status_code == 200
-    assert [c["current_source"] for c in fake_db.recall_calls] == ["hook", "rest", "rest"]
+    assert [c["current_source"] for c in fake_db.recall_calls] == ["hook", "eval", "rest", "rest"]
 
 
 async def test_lifespan_starts_and_cancels_cleanly(monkeypatch):
@@ -425,6 +496,7 @@ async def test_context_pack_query_excludes_bulk_kinds(tmp_path, monkeypatch):
     for i in range(5):
         real.remember([f"skill: deploy helper {i} docker homeserver"], [None], kind="skill", scope="skills-archive")
     monkeypatch.setattr(server, "db", real)
+    monkeypatch.setattr(server.reranker, "api_key", "")
 
     async def no_embedding(query):
         return None
@@ -544,6 +616,7 @@ async def test_health_reports_degraded_search_while_queries_cannot_be_embedded(f
     assert body["status"] == "degraded"
     assert body["embedder"]["last_error"] == "ReadTimeout: "
     assert body["pending_embeddings"] == 2
+    assert body["acted_cache"]["boosted_scopes"] == ["project:x"]
 
     monkeypatch.setattr(server.embedder, "_query_failing", False)
     monkeypatch.setattr(server.embedder, "_circuit_open_until", 0.0)
@@ -598,3 +671,40 @@ async def test_restore_api_returns_404_for_an_active_memory(tmp_path, monkeypatc
         assert body == {"id": mid, "restored": True, "was": "wrong"}
         changes = (await client.get("/api/v1/changes?days=7", headers=AUTH_HEADER)).json()
     assert changes["retired"] == [] and changes["restored"][0]["ids"] == [mid]
+
+
+async def test_reclassify_api_validates_auth_kind_bulk_and_missing(tmp_path, monkeypatch):
+    from usage import LoggedDatabase
+    real = LoggedDatabase(tmp_path / "reclassify.db")
+    monkeypatch.setattr(server, "db", real)
+    hid = real.remember(["PR #22 added escrow"], [None], kind="handoff", scope="project:gearhub")["saved_ids"][0]
+    sid = real.remember(["skill: x | y | path: z"], [None], kind="skill", scope="skills-archive")["saved_ids"][0]
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        assert (await client.post(f"/api/v1/memory/{hid}/kind", json={"kind": "fact"})).status_code == 401
+        assert (await client.post(f"/api/v1/memory/{hid}/kind", json={"kind": "skill"}, headers=AUTH_HEADER)).status_code == 422
+        assert (await client.post(f"/api/v1/memory/{sid}/kind", json={"kind": "fact"}, headers=AUTH_HEADER)).status_code == 400
+        assert (await client.post("/api/v1/memory/99999/kind", json={"kind": "fact"}, headers=AUTH_HEADER)).status_code == 404
+
+        resp = await client.post(f"/api/v1/memory/{hid}/kind", json={"kind": "fact"}, headers=AUTH_HEADER)
+        assert resp.status_code == 200
+        assert resp.json() == {"id": hid, "scope": "project:gearhub", "old_kind": "handoff", "kind": "fact", "changed": True}
+        assert real.open_handoffs("project:gearhub") == []
+        changes = (await client.get("/api/v1/changes?days=7", headers=AUTH_HEADER)).json()
+        assert changes["reclassified"][0]["ids"] == [hid]
+        assert changes["reclassified"][0]["from"] == "handoff" and changes["reclassified"][0]["to"] == "fact"
+
+        real.forget(hid, reason="done")
+        assert (await client.post(f"/api/v1/memory/{hid}/kind", json={"kind": "decision"}, headers=AUTH_HEADER)).status_code == 404
+
+
+async def test_recall_api_forwards_include_global_flag(fake_db, monkeypatch):
+    monkeypatch.setattr(server.embedder, "embed_query", lambda q: asyncio.sleep(0, [0.1] * 1024))
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        assert (await client.post("/api/v1/recall", json={"query": "deploy", "scope": "project:x"},
+                                  headers=AUTH_HEADER)).status_code == 200
+        assert (await client.post("/api/v1/recall", json={"query": "deploy", "scope": "project:x",
+                                                          "include_global": False},
+                                  headers=AUTH_HEADER)).status_code == 200
+    assert [c["include_global"] for c in fake_db.recall_calls] == [True, False]

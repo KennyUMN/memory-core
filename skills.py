@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -155,12 +156,12 @@ def _dedupe(found: List[Dict[str, str]]) -> List[Dict[str, str]]:
 
 # ---------- git ----------
 
-def _git(args: List[str], cwd: Optional[Path] = None) -> str:
+def _git(args: List[str], cwd: Optional[Path] = None, stdin: Optional[str] = None) -> str:
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "true"}
     cmd = ["git", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
            "-c", "core.symlinks=true", *args]
     try:
-        res = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
+        res = subprocess.run(cmd, cwd=cwd, env=env, input=stdin, capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         raise SkillSourceError(f"git {args[0]} timed out after {GIT_TIMEOUT_S}s")
     if res.returncode != 0:
@@ -184,12 +185,35 @@ def _check_size(root: Path) -> None:
         raise SkillSourceError(f"repo is larger than {MAX_REPO_BYTES // (1024 * 1024)} MB")
 
 
+def _sparse_pattern(rel_dir: str) -> str:
+    """A non-cone sparse-checkout pattern matching exactly one folder."""
+    if rel_dir == "":
+        return "/*"
+    return "/" + re.sub(r"([\\*?\[\]!#])", r"\\\1", rel_dir) + "/"
+
+
+def _checkout_skill_dirs(repo: Path, rev: str) -> None:
+    """Check out only the folders of `rev` that hold a SKILL.md.
+
+    The clone is blobless, so files outside those folders are never downloaded and a large
+    repo stays small on disk. Bundles only ship a skill's own folder, so nothing is lost.
+    """
+    names = _git(["ls-tree", "-r", "--name-only", "-z", rev], cwd=repo).split("\0")
+    dirs = sorted({posixpath.dirname(n) for n in names if posixpath.basename(n) == "SKILL.md"})
+    if not dirs:
+        raise SkillSourceError("no SKILL.md files found in this repo")
+    patterns = "".join(_sparse_pattern(d) + "\n" for d in dirs)
+    _git(["sparse-checkout", "set", "--no-cone", "--stdin"], cwd=repo, stdin=patterns)
+    _git(["reset", "--hard", rev], cwd=repo)
+
+
 def clone(clone_url: str, dest: Path) -> str:
     SOURCES_DIR.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=".clone-", dir=SOURCES_DIR))
     try:
         _git(["clone", "--depth", "1", "--single-branch", "--no-tags", "--no-recurse-submodules",
-              "--", clone_url, str(tmp / "repo")])
+              "--filter=blob:none", "--no-checkout", "--", clone_url, str(tmp / "repo")])
+        _checkout_skill_dirs(tmp / "repo", "HEAD")
         _check_size(tmp / "repo")
         if dest.exists():
             shutil.rmtree(dest)
@@ -201,7 +225,7 @@ def clone(clone_url: str, dest: Path) -> str:
 
 def pull(dest: Path) -> str:
     _git(["fetch", "--depth", "1", "--no-tags", "--no-recurse-submodules", "origin", "HEAD"], cwd=dest)
-    _git(["reset", "--hard", "FETCH_HEAD"], cwd=dest)
+    _checkout_skill_dirs(dest, "FETCH_HEAD")
     _git(["clean", "-fdx"], cwd=dest)
     _check_size(dest)
     return _git(["rev-parse", "HEAD"], cwd=dest)
