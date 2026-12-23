@@ -147,6 +147,7 @@ def test_dry_run_bad_reply_and_missing_key(tmp_path, monkeypatch, capsys):
     lines = run(db, FakeModel({(a, b): ("supersede_old", "newer")}), dry_run=True)
     assert lines == [f"would retire older #{a} -> kept #{b} [{SCOPE}]: newer"]
     assert db.memory_detail(a)["valid_to"] is None and db.changes()["retired"] == []
+    assert "if NEWER adds rationale or context, never pick this" in consolidate.PROMPT
 
     [err] = run(db, FakeModel(reply="not json"))
     assert err.startswith("error") and db.memory_detail(a)["valid_to"] is None
