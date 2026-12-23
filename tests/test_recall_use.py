@@ -630,3 +630,77 @@ async def test_recall_ranked_logs_boost_overwrite_and_aggregates_in_usage_stats(
     assert details[1] == {"boost_rerank": {"promoted": 1, "survived": 1, "overwritten": 0}}
     assert details[2] == {"degraded": "bm25_only", "boost_rerank": {"promoted": 1, "survived": 1, "overwritten": 0}}
     assert details[3] == {}
+
+
+def test_exposures_carry_the_time_of_their_first_injection():
+    lines = transcript(
+        {**injection(1), "timestamp": "2026-12-23T01:02:03.456Z"},
+        {**injection(1, 2), "timestamp": "2026-12-23T02:00:00.000Z"},
+        {**injection(3), "timestamp": "yesterday"},
+        agy("SYSTEM_MESSAGE", "SYSTEM_SDK", content=injection(4)["attachment"]["content"][0], created_at="2026-12-23T03:00:00Z"),
+    )
+    exposures = recall_use.used_with_exposures(lines)[2]
+    assert [e.get("at") for e in exposures] == ["2026-12-23T01:02:03.456Z", "2026-12-23T02:00:00.000Z", None, "2026-12-23T03:00:00Z"]
+    assert "at" not in exposures[2]
+
+
+@pytest.mark.asyncio
+async def test_used_endpoint_stores_injection_times_and_rejects_bad_ones(db):
+    exposure = {"id": 1, "channel": "resume", "rank": 1}
+    body = {"ids": [], "injected": 1, "injected_exposures": [{**exposure, "at": "2026-12-23T01:02:03Z"}]}
+    assert (await post_used(body)).status_code == 200
+    stored = db.events(type_="used")["items"][0]["detail"]["injected_exposures"]
+    assert stored == [{**exposure, "at": "2026-12-23T01:02:03Z"}]
+    body["injected_exposures"] = [{**exposure, "at": "soon"}]
+    assert (await post_used(body)).status_code == 422
+
+
+def test_memory_detail_lists_the_sessions_that_received_it(db):
+    other = db.remember(["two"], [None], scope="project:x")["saved_ids"][0]
+    at = "2026-12-23T01:02:03Z"
+    db.log_use([1], injected=1, session_id="s1", injected_ids=[1],
+               injected_exposures=[{"id": 1, "channel": "resume", "rank": 2, "at": at}])
+    db.log_use([], injected=2, session_id="s2", injected_ids=[1, other])
+    db.log_use([other], injected=1, session_id="s3", injected_ids=[other])
+    detail = db.memory_detail(1)
+    assert [(s["session_id"], s["used"], s["channel"], s["rank"], s["at"], s["position"]) for s in detail["sessions"]] == [
+        ("s2", False, None, None, None, 1), ("s1", True, "resume", 2, at, 2)]
+    assert all(e["type"] != "used" for e in detail["events"])
+
+
+def test_standing_brief_exposures_and_cited_fact_attribution():
+    startup = (
+        f"memory-core (project:x):\n  {DATA_NOTICE}\n"
+        "- Open handoffs for this repo:\n  #90 open work\n"
+        "- Standing brief (summary of 5 repo facts, 2026-12-22):\n"
+        "  #300 - Deploy uses make deploy [#10, #11]\n"
+        "    - Nightly cron runs at 19:45 UTC [#12]\n"
+        "- Not checked for 30+ days:\n  #12 [project:x] stale fact\n"
+    )
+    legacy = (
+        f"memory-core (project:y):\n  {DATA_NOTICE}\n"
+        "- Standing brief #301 (summary of 2 repo facts, 2026-12-22): - Old summary [#13]\n"
+    )
+    # Acting on cited #10 (via memory_get) credits #300; #10/#11/#13 are never inflated into injected.
+    lines = transcript(
+        {"type": "attachment", "attachment": {"content": [startup]}},
+        tool("mcp__memory-core__memory_get", {"ids": [10]}),
+        {"type": "attachment", "attachment": {"content": [legacy]}},
+        said("Checked #13."),
+    )
+    used, injected, exposures = recall_use.used_with_exposures(lines)
+    assert injected == [12, 90, 300, 301]
+    assert used == [300, 301]
+    assert exposures == [
+        {"id": 12, "channel": "session_start", "rank": 3},
+        {"id": 90, "channel": "session_start", "rank": 1},
+        {"id": 300, "channel": "session_start", "rank": 2},
+        {"id": 301, "channel": "session_start", "rank": 1},
+    ]
+
+    # When #12 was separately injected, acting on #12 credits #12 only, not the standing brief #300.
+    separate = transcript(
+        {"type": "attachment", "attachment": {"content": [startup]}},
+        said("Verified #12."),
+    )
+    assert recall_use.used_ids(separate) == ([12], [12, 90, 300])

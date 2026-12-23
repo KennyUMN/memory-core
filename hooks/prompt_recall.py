@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """UserPromptSubmit (Claude Code) & PreInvocation (Antigravity) hook: inject matching memories.
 
-Runs one memory-core recall per user prompt in the repo scope (global facts included) and injects at most
+Runs one memory-core recall per user prompt in the repo scope (include_global=False) and injects at most
 MAX_FACTS facts whose cross-encoder rerank_score clears MIN_RERANK_SCORE. Cosine similarity alone
 cannot tell a relevant fact from noise (unrelated facts reach 0.44), so it gates only when the
 reranker is off. Facts unchecked for 30+ days must clear a higher bar (STALE gates) and are badged
@@ -9,7 +9,8 @@ reranker is off. Facts unchecked for 30+ days must clear a higher bar (STALE gat
 whose file anchor no longer holds in this checkout gets the same higher bar and an [anchor moved: path] badge.
 Facts already injected earlier in the session are not repeated, and Antigravity's
 repeated PreInvocation calls for the same user message are skipped after the first invocation.
-Short prompts, slash commands, and harness payloads such as <task-notification> are skipped.
+Short prompts, slash commands, harness payloads, bare URLs, plugin-read instructions, and short
+confirmations are skipped.
 Requests carry X-Memory-Source: hook so the server can keep these automatic recalls out of the
 weak-query gap list.
 
@@ -59,6 +60,25 @@ SOURCE_VALUE = "hook"
 RESUME_RE = re.compile(
     r"(lanjut(kan)?|terus(in|kan)?|gas|continue|resume|keep going|carry on|go on"
     r"|where (were we|did we leave off)|what was i doing)( \w+){0,3}[\s.!?]*", re.IGNORECASE)
+URL_ONLY_RE = re.compile(r"^(?:https?://\S+\s*)+$", re.IGNORECASE)
+HARNESS_READ_RE = re.compile(
+    r"^Read\s+(?:/|~/)[^\s]*(?:/\.(?:claude|gemini|agents)/|/SKILL\.md\b)", re.IGNORECASE)
+MAX_APPROVAL_CHARS = 100
+_APPROVAL_OPEN = r"(?:ok(?:ay|e)?|yes|yep|yeah|sure|siap|sip|mantap|lgtm|sounds good|go ahead|do it)"
+_APPROVAL_VERB = (
+    r"(?:implement|build|run|do|execute|start|proceed|apply|ship|fix|merge|push"
+    r"|jalankan|kerjakan|bangun|buat|lanjutkan|eksekusi|gas)"
+)
+_APPROVAL_FILL = (
+    r"(?:the|it|this|that|them|both|all|of|semua(?:nya)?|ini|itu|next[- ]level ideas(?:-?nya)?"
+    r"|ideas(?:-?nya)?|option\s*\d+|#\d+(?:\s*(?:\+|and|dan|&|,)\s*#?\d+)*|\d+(?:\s*(?:\+|and|dan|&|,)\s*\d+)*"
+    r"|terlebih dahulu|dulu|first|aja|ya|dong|please|pls|tolong|coba|langsung|just|now|together|bareng)"
+)
+APPROVAL_RE = re.compile(
+    rf"^{_APPROVAL_OPEN}(?:[\s,!.]+(?:and|dan|please|pls|tolong|coba|langsung|just))*"
+    rf"(?:[\s,!.]+{_APPROVAL_VERB}(?:\s+{_APPROVAL_FILL})*)?[\s.!?]*$",
+    re.IGNORECASE,
+)
 RESUME_HANDOFFS = 5
 RESUME_RECENT = 5
 
@@ -94,7 +114,13 @@ def is_resume(prompt: str) -> bool:
 def worth_recalling(prompt: str) -> bool:
     text = prompt.strip()
     # Prompts opening with a tag are harness payloads (<task-notification>, <command-message>), not user words.
-    return len(text) >= MIN_PROMPT_CHARS and not text.startswith(("/", "<"))
+    if len(text) < MIN_PROMPT_CHARS or text.startswith(("/", "<")):
+        return False
+    if URL_ONLY_RE.fullmatch(text) or HARNESS_READ_RE.match(text):
+        return False
+    if len(text) <= MAX_APPROVAL_CHARS and APPROVAL_RE.fullmatch(text):
+        return False
+    return True
 
 
 def tag_moved_anchors(facts: Iterable[Dict[str, Any]], scope: str, cwd: str) -> List[Dict[str, Any]]:
@@ -123,9 +149,14 @@ def is_confident(result: Dict[str, Any]) -> bool:
     return (result.get("similarity") or 0) >= (STALE_MIN_SIMILARITY if stale else MIN_SIMILARITY)
 
 
-def pick(results: Iterable[Dict[str, Any]], seen: Set[int]) -> List[Dict[str, Any]]:
-    """Confident results not yet injected this session, best first, at most MAX_FACTS."""
-    return [r for r in results if is_confident(r) and r["id"] not in seen][:MAX_FACTS]
+def pick(results: Iterable[Dict[str, Any]], seen: Set[int], scope: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Confident in-scope results not yet injected this session, best first, at most MAX_FACTS."""
+    def in_scope(r: Dict[str, Any]) -> bool:
+        if not scope or scope == "global":
+            return True
+        return r.get("scope") != "global"
+
+    return [r for r in results if in_scope(r) and is_confident(r) and r["id"] not in seen][:MAX_FACTS]
 
 
 def render(scope: str, facts: List[Dict[str, Any]]) -> str:
@@ -233,9 +264,11 @@ def run(stdin_text: str, env: dict, call: Optional[Recall] = None, get: Optional
         blocks.append(render_resume(scope, handoffs, recent))
     if searchable:
         reply = (call if call is not None else recall)(
-            url, token, {"query": prompt.strip()[:MAX_QUERY_CHARS], "scope": scope, "k": RECALL_K})
+            url, token, {"query": prompt.strip()[:MAX_QUERY_CHARS], "scope": scope, "k": RECALL_K,
+                         "include_global": False})
         scope = reply.get("scope") or scope
-        facts = pick(tag_moved_anchors(reply.get("results") or [], scope, str(cwd)), seen | {m["id"] for m in shown})
+        facts = pick(tag_moved_anchors(reply.get("results") or [], scope, str(cwd)),
+                     seen | {m["id"] for m in shown}, scope=scope)
         shown += facts
         blocks.append(render(scope, facts))
     seen_ids.add(session_id, (m["id"] for m in shown))

@@ -42,7 +42,6 @@
   --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px; --sp-6: 32px; --sp-7: 48px; --sp-8: 64px;
   --t-xs: 0.75rem; --t-sm: 0.8125rem; --t-base: 1rem; --t-md: 1.125rem; --t-lg: 1.3125rem; --t-xl: 1.75rem;
   --t-2xl: clamp(1.75rem, 1.35rem + 1.5vw, 2.5rem);
-  --t-abstract: clamp(1.4rem, 1.05rem + 1.45vw, 2.25rem);
 
   --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
   --ease-in: cubic-bezier(0.5, 0, 0.75, 0);
@@ -182,7 +181,7 @@ main { grid-area: main; min-width: 0; max-width: 76rem; padding: var(--sp-6) var
 .sheet > h3 small { font: 400 var(--t-xs) var(--font-mono); color: var(--ink-3); }
 
 /* Ledger */
-.abstract { font: 400 var(--t-abstract)/1.22 var(--font-serif); letter-spacing: -0.018em; max-width: 34ch; text-wrap: pretty; }
+.abstract { font: 400 var(--t-md)/1.4 var(--font-serif); color: var(--ink-2); text-wrap: pretty; }
 .num { color: var(--stamp); font-weight: 600; font-variant-numeric: lining-nums tabular-nums; }
 .figures {
   display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); margin: var(--sp-6) 0;
@@ -269,7 +268,10 @@ main { grid-area: main; min-width: 0; max-width: 76rem; padding: var(--sp-6) var
 .review { margin-top: var(--sp-4); }
 .review li { grid-template-columns: 5.75rem minmax(0, 1fr) auto; }
 .review .acts { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
-@media (max-width: 720px) { .review li { grid-template-columns: minmax(0, 1fr); } .review .acts { justify-content: flex-start; } }
+@media (max-width: 720px) { .latest.review li { grid-template-columns: minmax(0, 1fr); } .review .acts { justify-content: flex-start; } }
+.latest .fold { list-style: none; margin: 6px 0 0; padding: 0; }
+.latest .fold li { grid-template-columns: minmax(0, 1fr) auto; border-bottom: 0; border-top: 1px dotted var(--rule-strong); }
+.changes summary { cursor: pointer; }
 .review .why, .changes .why { color: var(--ink-3); font: var(--t-xs) var(--font-mono); }
 
 .stamp {
@@ -277,7 +279,7 @@ main { grid-area: main; min-width: 0; max-width: 76rem; padding: var(--sp-6) var
   font: 600 0.6875rem/1 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; white-space: nowrap;
 }
 .t-recall, .t-context_pack { color: var(--ink-2); }
-.t-search_docs, .t-verify, .t-reclassify { color: var(--sea); }
+.t-search_docs, .t-verify, .t-reclassify, .t-used { color: var(--sea); }
 .t-remember, .t-handoff { color: var(--ochre); }
 .t-forget, .t-retired { color: var(--stamp); }
 .t-held { color: var(--ink-2); }
@@ -419,6 +421,24 @@ main { grid-area: main; min-width: 0; max-width: 76rem; padding: var(--sp-6) var
 .ids { display: flex; flex-wrap: wrap; gap: 6px; }
 pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--paper-sunk); font: var(--t-xs)/1.5 var(--font-mono); color: var(--ink-2); }
 
+.trace-bar { display: flex; flex-wrap: wrap; gap: 3px 8px; margin-top: 6px; }
+.trace-bar > span { display: flex; flex-wrap: wrap; gap: 3px; }
+.trace-bar i { width: 7px; height: 12px; border: 1px solid var(--rule-strong); border-radius: 1px; }
+.trace-bar i.on { background: var(--sea); border-color: var(--sea); }
+.trace h4 { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; margin: var(--sp-4) 0 0; padding-bottom: 6px; border-bottom: 1px solid var(--rule-strong); font: 600 var(--t-md)/1.2 var(--font-serif); }
+.trace h4 span { font: var(--t-xs)/1.4 var(--font-mono); color: var(--ink-3); }
+.trace ol { list-style: none; margin: 0; padding: 0; }
+.trace-row {
+  display: grid; grid-template-columns: 1.75rem 4.5rem 3.5rem minmax(0, 1fr); gap: 10px; align-items: baseline;
+  width: 100%; min-height: 36px; padding: 7px 4px; border: 0; border-bottom: 1px solid var(--rule); background: none;
+  color: var(--ink-3); font: var(--t-xs)/1.4 var(--font-mono); text-align: left; cursor: pointer;
+}
+.trace-row:hover { background: var(--paper-sunk); }
+.trace-row .txt { font: var(--t-sm)/1.4 var(--font-serif); color: var(--ink-2); overflow-wrap: anywhere; }
+.trace-row.on .mark { color: var(--sea); font-weight: 600; }
+.trace-row.on .txt { color: var(--ink); }
+.trace .fine { margin-top: var(--sp-3); }
+
 /* Overlays */
 .overlay { position: fixed; inset: 0; z-index: 50; }
 .scrim { position: absolute; inset: 0; background: var(--scrim); animation: fade var(--dur-2) var(--ease-out); }
@@ -443,6 +463,10 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
 .drawer-panel h3 { margin: var(--sp-6) 0 var(--sp-2); font: 600 var(--t-md)/1.2 var(--font-serif); }
 .hist li { display: grid; grid-template-columns: 5.5rem minmax(0, 1fr); gap: 4px 10px; padding: 8px 0; border-bottom: 1px dotted var(--rule-strong); font-size: 0.97rem; }
 .hist time, .hist .who { font: var(--t-xs)/1.5 var(--font-mono); color: var(--ink-3); }
+.hist li:has(.sess) { align-items: center; }
+.hist .sess { min-height: 28px; padding: 0; border: 0; background: none; color: var(--ink-3); font: var(--t-xs)/1.5 var(--font-mono); text-align: left; cursor: pointer; }
+.hist .sess:hover { color: var(--ink); text-decoration: underline; }
+.hist .sess.on b { color: var(--sea); }
 .hist .q { overflow-wrap: anywhere; }
 .hist .weak { color: var(--ochre); font: var(--t-xs) var(--font-mono); }
 
@@ -518,6 +542,8 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
   .axis-label { display: none; }
   .chron-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .gap-list li { grid-template-columns: minmax(0, 1fr); }
+  .trace-row { grid-template-columns: 1.75rem 4.5rem minmax(0, 1fr); }
+  .trace-row .txt { grid-column: 1 / -1; }
   .ev-row { grid-template-columns: auto auto minmax(0, 1fr) auto; grid-template-areas: "time type who ms" "sum sum sum sum"; gap: 6px 10px; }
   .drawer-panel { top: auto; left: 0; width: 100%; max-height: 88dvh; padding: var(--sp-4) var(--sp-4) var(--sp-7); border-left: 0; border-top: 2px solid var(--ink); animation-name: rise; }
   .life { grid-template-columns: minmax(0, 1fr); border-top: 0; border-left: 2px solid var(--ink); margin-left: 6px; }
@@ -570,6 +596,26 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
 .attn .a-dormant { --ac: var(--plum); }
 .attn .a-merge { --ac: var(--moss); }
 .all-clear { margin: 0; font: italic var(--t-md)/1.4 var(--font-serif); color: var(--ink-2); }
+
+/* Triage desk */
+.desk { margin-bottom: var(--sp-4); padding: var(--sp-4) var(--sp-5); background: var(--card); border: 1px solid var(--rule); border-left: 4px solid var(--stamp); box-shadow: var(--shadow); }
+.desk:focus { outline: none; }
+.desk.t-handoff { --ac: var(--ochre); }
+.desk.t-conflict { --ac: var(--plum); }
+.desk.t-fact { --ac: var(--sea); }
+.desk.t-scope { --ac: var(--moss); }
+.desk[class*="t-"] { border-left-color: var(--ac); color: inherit; }
+.desk-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font: var(--t-xs)/1.4 var(--font-mono); color: var(--ink-3); }
+.desk-head .stamp { color: var(--ac); }
+.desk-head .pos { margin-left: auto; font-variant-numeric: tabular-nums; }
+.desk-text { margin: var(--sp-3) 0; min-height: 4.5em; max-height: 38vh; overflow-y: auto; max-width: 78ch; font: 400 1.25rem/1.5 var(--font-serif); white-space: pre-wrap; overflow-wrap: anywhere; }
+.desk-why { font: var(--t-xs)/1.5 var(--font-mono); color: var(--ink-2); }
+.desk-acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: var(--sp-3); }
+.desk-acts .btn.go { border-color: var(--moss); color: var(--moss); }
+.desk-acts .nav { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+.desk-msg { min-height: 1.4em; margin: 0 0 var(--sp-3); font: var(--t-xs)/1.4 var(--font-mono); color: var(--ink-3); }
+.desk-msg.is-err { color: var(--stamp); }
+@media (max-width: 720px) { .desk { padding: var(--sp-4); } .desk-acts .btn { min-height: 44px; } .desk-acts .nav { margin-left: 0; } }
 
 /* Kind chips and freshness */
 .kind { display: inline-block; padding: 1px 7px; border-radius: 999px; font: 500 var(--t-xs)/1.5 var(--font-mono); color: var(--kc, var(--ink-2)); background: color-mix(in oklab, var(--kc, var(--ink-2)) 13%, transparent); white-space: nowrap; }
@@ -682,7 +728,7 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
       <button class="tab" role="tab" id="t-log" data-view="log" aria-controls="v-log" aria-selected="false" tabindex="-1">Log <kbd>5</kbd></button>
       <button class="tab" role="tab" id="t-skills" data-view="skills" aria-controls="v-skills" aria-selected="false" tabindex="-1">Skills <kbd>6</kbd></button>
     </div>
-    <p class="colophon">Browse and retire.<br><kbd>1–6</kbd> views · <kbd>/</kbd> find<br><kbd>r</kbd> refresh · <kbd>a</kbd> auto · <kbd>b</kbd> skills<br><span id="hostName"></span></p>
+    <p class="colophon">Browse and retire.<br><kbd>1–6</kbd> views · <kbd>/</kbd> find<br><kbd>r</kbd> refresh · <kbd>a</kbd> auto · <kbd>b</kbd> skills<br><kbd>v</kbd> true · <kbd>x</kbd> retire<br><kbd>s</kbd> snooze · <kbd>u</kbd> undo<br><kbd>j</kbd> next · <kbd>k</kbd> back<br><span id="hostName"></span></p>
   </nav>
 
   <main>
@@ -690,7 +736,7 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
       <div class="notice" hidden></div>
       <h2 class="sr">Ledger</h2>
       <p class="abstract slot" id="abstract"></p>
-      <section class="attention" aria-labelledby="attnTitle"><p class="attention-head" id="attnTitle">Needs you</p><div class="slot" id="attention"></div><div class="slot" id="review"></div></section>
+      <section class="attention" aria-labelledby="attnTitle"><p class="attention-head" id="attnTitle">Needs you</p><div class="slot" id="desk"></div><p class="desk-msg slot" id="deskMsg" role="status"></p><div class="slot" id="attention"></div><div class="slot" id="review"></div></section>
       <dl class="figures slot" id="figures"></dl>
       <div class="ledger-hero">
         <div class="hero-side">
@@ -844,11 +890,12 @@ pre.json { margin: var(--sp-3) 0 0; padding: var(--sp-3); max-width: 100%; white
       <div class="notice" hidden></div>
       <header class="view-head">
         <h2>Log</h2>
-        <p class="lede">Every recall, document search, remember and forget, newest first. Select an entry to see its numbers and the cards it touched.</p>
+        <p class="lede">Every recall, document search, remember and forget, newest first. Select an entry to see its numbers and the cards it touched. Sessions shows which cards each session was given and which it acted on.</p>
       </header>
       <div class="controls">
         <div class="seg" role="group" aria-label="Event type" id="typeSeg">
           <button type="button" data-type="" aria-pressed="true">All</button>
+          <button type="button" data-type="used" aria-pressed="false">Sessions</button>
           <button type="button" data-type="recall" aria-pressed="false">Recall</button>
           <button type="button" data-type="context_pack" aria-pressed="false">Pack</button>
           <button type="button" data-type="search_docs" aria-pressed="false">Docs</button>
@@ -921,7 +968,7 @@ const $ = (id) => document.getElementById(id);
 const SVGNS = "http://www.w3.org/2000/svg";
 const VIEWS = ["ledger", "stacks", "chronicle", "recall", "log", "skills"];
 const TITLES = { ledger: "Ledger", stacks: "Stacks", chronicle: "Chronicle", recall: "Recall", log: "Log", skills: "Skills" };
-const TYPES = { recall: "recall", context_pack: "pack", search_docs: "docs", remember: "remember", verify: "verify", reclassify: "reclassify", triage_checked: "triage", closes_when_suggested: "suggest", closes_when_accepted: "accept", handoff_snoozed: "snooze", forget: "forget", used: "used" };
+const TYPES = { recall: "recall", context_pack: "pack", search_docs: "docs", remember: "remember", verify: "verify", reclassify: "reclassify", triage_checked: "triage", closes_when_suggested: "suggest", closes_when_accepted: "accept", handoff_snoozed: "snooze", consolidate_checked: "consolidate", consolidation_suggested: "conflict", consolidation_dismissed: "keep both", forget: "forget", used: "session" };
 const PAGE = 30, EV_PAGE = 40, LATEST_N = 6, AUTO_MS = 15000, CORPUS_CAP = 6000, ALIKE_MIN = 0.6, ALIKE_MAX_ITEMS = 600;
 
 const store = {
@@ -951,6 +998,8 @@ const S = {
 
 // skills-archive holds hundreds of imported SKILL.md cards; views hide it unless asked.
 const BULK_SCOPES = new Set(["skills-archive"]);
+// Synced or generated text: checking it by hand means nothing.
+const BULK_KINDS = new Set(["skill", "doc_chunk", "standing_answer"]);
 const DAY_MS = 86400e3, STALE_DAYS = 30, STALE_HANDOFF_DAYS = 7, DORMANT_DAYS = 14, CORPUS_TTL_MS = 60e3, PLAY_K = 10, SIMILAR_MIN = 0.3, SIMILAR_N = 5;
 
 /* ---------- helpers ---------- */
@@ -1021,7 +1070,7 @@ async function apiSend(method, path, body) {
   } catch { throw new Error("the server is unreachable"); }
   if (r.status === 401 || r.status === 403) throw new AuthError("auth");
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(typeof data.detail === "string" ? data.detail : `HTTP ${r.status}`);
+  if (!r.ok) { const e = new Error(typeof data.detail === "string" ? data.detail : `HTTP ${r.status}`); e.status = r.status; throw e; }
   return data;
 }
 
@@ -1044,7 +1093,7 @@ const shown = (items) => (S.bulk ? items : items.filter((m) => !isBulk(m)));
 const ageDays = (s) => (Date.now() - toMs(s)) / DAY_MS;
 const isOpenHandoff = (m) => !m.valid_to && m.kind === "handoff";
 const isGitBaton = (m) => (m.tags || []).includes("auto-git");
-const needsVerify = (m) => !m.valid_to && !isBulk(m) && m.kind !== "handoff" && ageDays(m.verified_at || m.valid_from) > STALE_DAYS;
+const needsVerify = (m) => !m.valid_to && !isBulk(m) && !BULK_KINDS.has(m.kind) && m.kind !== "handoff" && ageDays(m.verified_at || m.valid_from) > STALE_DAYS;
 const isDormant = (m) => !m.valid_to && !isBulk(m) && !m.hits && ageDays(m.valid_from) > DORMANT_DAYS;
 const actedRate = (m) => (m.injected ? (m.used || 0) / m.injected : null);
 const isDeadWeight = (m) => !m.valid_to && !isBulk(m) && (m.injected || 0) >= 5 && !(m.used || 0);
@@ -1124,7 +1173,7 @@ const LOADERS = {
   async ledger() {
     const [u, st, ev, health, ch, review] = await Promise.all([api(`/api/v1/usage?days=${S.days}`), api("/api/v1/stats"), api(`/api/v1/events?limit=${TOPO.EVENTS}`), embedderHealth(), api("/api/v1/changes?days=7"), api("/api/v1/handoffs/review")]);
     const corpus = await corpusFresh(st);
-    return (first) => { renderLedger(u, st, ev, first); renderChanges(ch); renderAttention(st, u, corpus, health); renderReview(review); renderBoostNote(health, u); renderTopo(corpus, ev.items || [], st); };
+    return (first) => { renderLedger(u, st, ev, first); renderChanges(ch); renderAttention(st, u, corpus, health); setDesk(review, st.scope_merges || []); renderReview(review); renderBoostNote(health, u); renderTopo(corpus, ev.items || [], st); };
   },
   async stacks() {
     const corpus = await corpusFresh();
@@ -1147,6 +1196,7 @@ const LOADERS = {
     if (S.ev.type) p.set("type", S.ev.type);
     if ($("fAgent").value) p.set("agent_name", $("fAgent").value);
     const data = await api("/api/v1/events?" + p);
+    if (data.items.some((e) => e.type === "used")) await corpusFresh();
     return () => renderLog(data);
   },
 };
@@ -1188,13 +1238,11 @@ function renderLedger(u, st, ev, first) {
   const used = u.used || 0, injected = u.injected || 0;
   const parts = [];
   if (!st.active && !st.retired) parts.push("The core is empty. Cards appear here once an agent calls remember.");
-  else parts.push("The core holds ", N(st.active), plural(st.active, " memory", " memories"), " across ", N(scopes), plural(scopes, " scope", " scopes"),
-    ", with ", N(st.retired), " retired and kept on file. ");
-  if (recalls) parts.push(`In the last ${u.days} days agents asked `, N(recalls), plural(recalls, " time", " times"), "; ", N(confident), " came back confident",
-    weak ? [" and ", N(weak), " found nothing solid"] : "",
-    degraded ? ["; ", N(degraded), " ran on keywords alone while the embedder was down."] : ".");
+  else parts.push(N(st.active), " held across ", N(scopes), plural(scopes, " scope. ", " scopes. "));
+  if (recalls) parts.push(N(recalls), plural(recalls, " recall", " recalls"), ` in ${u.days} days: `, N(confident), " confident",
+    weak ? [", ", N(weak), " weak"] : "", degraded ? [", ", N(degraded), " on keywords alone"] : "", ".");
   else if (st.active || st.retired) parts.push(`No agent has recalled anything in the last ${u.days} days.`);
-  $("abstract").replaceChildren(...parts.flat());
+  put($("abstract"), parts);
 
   const added = (st.per_day || []).reduce((a, d) => a + (d.n || 0), 0);
   const conf = pctOf(confident, recalls);
@@ -1285,7 +1333,7 @@ function renderAttention(st, u, corpus, health) {
     ["merge", merges, plural(merges, "look-alike scope", "look-alike scopes"), "merge into one spelling", () => $("merges").scrollIntoView({ behavior: "smooth", block: "center" })],
   ];
   const open = cards.filter((c) => c[1] > 0).length;
-  $("attnTitle").replaceChildren("Needs you ", open ? h("b", null, `${open} of ${cards.length}`) : null);
+  put($("attnTitle"), "Needs you ", open ? h("b", null, `${open} of ${cards.length}`) : null);
   put($("attention"),
     h("div", { class: "attn" }, cards.map(([key, n, label, sub, go]) =>
       h("button", { type: "button", class: "a-" + key, disabled: !n, "data-k": "attn-" + key, onclick: go },
@@ -1293,7 +1341,7 @@ function renderAttention(st, u, corpus, health) {
     open ? null : h("p", { class: "all-clear" }, "Nothing needs you right now."),
     corpus.truncated ? h("p", { class: "fine" }, `Counted from the newest ${fmtN(corpus.items.length)} of ${fmtN(corpus.total)} cards.`) : null);
 }
-const REVIEW_SHOWN = 6, SNOOZE_DAYS = 7;
+const SNOOZE_DAYS = 7;
 function conditionText(conditions) {
   return (conditions || []).map((c) => {
     if (c.pr) return `PR ${c.repo || ""}#${c.pr} is merged`;
@@ -1301,29 +1349,15 @@ function conditionText(conditions) {
     return `${c.path} ${c.contains ? `contains “${c.contains}”` : "exists"} on the default branch`;
   }).join(" and ");
 }
-// Handoffs that need a decision. A suggested condition does nothing until "Accept" sends back exactly what is shown.
+// Snoozed handoffs only; the ones that need a decision are on the triage desk.
 function renderReview(q) {
-  const items = q.items || [], snoozed = q.snoozed || [];
-  const btn = (label, title, id, path, body) => h("button", { type: "button", class: "btn small", title, "data-k": `rv-${label}-${id}`,
-    onclick: (e) => reviewAction(e.currentTarget, id, path, body) }, label);
-  const row = (m) => {
-    const why = [m.suggestion ? `suggested: close itself when ${conditionText(m.suggestion)}` : null,
-      m.ignored ? `shown in ${fmtN(m.injected)} sessions, never acted on` : null,
-      `open ${Math.floor(ageDays(m.valid_from))}d`].filter(Boolean).join(" · ");
-    return h("li", null, stamp("handoff", m.suggestion ? "suggest" : m.ignored ? "ignored" : "old"),
-      h("span", { class: "sum" }, `#${m.id} [${m.scope}] ${clip(m.content, 200)}`, h("br"), h("span", { class: "why" }, why)),
-      h("span", { class: "acts" },
-        m.suggestion ? btn("Accept", "Let this handoff close itself once the condition holds", m.id, `/api/v1/memory/${m.id}/closes-when`, { closes_when: m.suggestion }) : null,
-        btn("Close", "The work is done or dropped; Undo is under Changed on its own", m.id, "/api/v1/forget", { id: m.id, reason: "handoff resolved" }),
-        btn("Snooze", `Keep it out of startup briefs for ${SNOOZE_DAYS} days`, m.id, `/api/v1/memory/${m.id}/snooze`, { days: SNOOZE_DAYS })));
-  };
+  const snoozed = q.snoozed || [], was = $("review").querySelector("details");
   const asleep = (m) => h("li", null, stamp("other", "snoozed"),
     h("span", { class: "sum" }, `#${m.id} [${m.scope}] ${clip(m.content, 120)}`, h("br"), h("span", { class: "why" }, `back ${fmtAbs(m.until)}`)),
-    h("span", { class: "acts" }, btn("Wake", "Put it back in startup briefs now", m.id, `/api/v1/memory/${m.id}/snooze`, { days: 0 })));
-  put($("review"),
-    items.length ? [h("p", { class: "sub-h" }, "Handoffs to review"), h("ol", { class: "latest review" }, items.slice(0, REVIEW_SHOWN).map(row))] : null,
-    items.length > REVIEW_SHOWN ? h("p", { class: "fine" }, `and ${fmtN(items.length - REVIEW_SHOWN)} more, shown as you clear these`) : null,
-    snoozed.length ? h("details", null, h("summary", { class: "fine" }, `${fmtN(snoozed.length)} snoozed`), h("ol", { class: "latest review" }, snoozed.map(asleep))) : null);
+    h("span", { class: "acts" }, h("button", { type: "button", class: "btn small", title: "Put it back in startup briefs now", "data-k": `rv-Wake-${m.id}`,
+      onclick: (e) => reviewAction(e.currentTarget, m.id, `/api/v1/memory/${m.id}/snooze`, { days: 0 }) }, "Wake")));
+  put($("review"), snoozed.length ? h("details", { open: !!was && was.open },
+    h("summary", { class: "fine" }, `${fmtN(snoozed.length)} snoozed`), h("ol", { class: "latest review" }, snoozed.map(asleep))) : null);
 }
 async function reviewAction(btn, id, path, body) {
   btn.disabled = true;
@@ -1338,6 +1372,215 @@ async function reviewAction(btn, id, path, body) {
     alert(`Could not update #${id}: ${err.message}`);
   }
 }
+
+/* ---------- triage desk ---------- */
+
+// One queue of everything that waits for a decision, one card at a time. After an action the next card shows at once
+// and the ledger reloads when the keys go quiet. `gone` hides decided cards until then; `pinned` holds undone ones in front.
+const DESK_RELOAD_MS = 1500;
+const newDesk = () => ({ review: {}, merges: [], ready: false, at: null, idx: 0, busy: false, timer: null, gone: new Set(), pinned: new Map(), undo: [] });
+let desk = newDesk();
+
+// Handoffs first (the server's order), then ambiguous conflicts, look-alike scopes, then unchecked facts.
+function deskQueue(review, merges, held, pinned) {
+  const byId = new Map(held.filter((m) => !m.valid_to).map((m) => [m.id, m]));
+  const rows = [
+    ...(review.items || []).map((m) => ({ key: "h" + m.id, type: "handoff", m: { ...byId.get(m.id), ...m } })),
+    ...(review.conflicts || []).filter((c) => byId.has(c.older_id) && byId.has(c.newer_id))
+      .map((c) => ({ key: `c${c.older_id}_${c.newer_id}`, type: "conflict", c })),
+    ...merges.map((p) => ({ key: `s${p.source}>${p.target}`, type: "scope", p })),
+    ...held.filter(needsVerify).sort((a, b) => (b.hits || 0) - (a.hits || 0) || ageDays(b.verified_at || b.valid_from) - ageDays(a.verified_at || a.valid_from))
+      .map((m) => ({ key: "v" + m.id, type: "fact", m })),
+  ];
+  const live = new Map(rows.map((r) => [r.key, r]));
+  const back = [...pinned.values()].filter((r) => (r.c ? byId.has(r.c.older_id) && byId.has(r.c.newer_id) : byId.has(r.m.id)))
+    .map((r) => live.get(r.key) || (r.c ? r : { ...r, m: { ...r.m, ...byId.get(r.m.id) } }));
+  const front = new Set(back.map((r) => r.key));
+  return [...back, ...rows.filter((r) => !front.has(r.key))];
+}
+function deskRows() {
+  return deskQueue(desk.review, desk.merges, (S.corpus && S.corpus.items) || [], desk.pinned).filter((r) => !desk.gone.has(r.key));
+}
+function setDesk(review, merges) {
+  Object.assign(desk, { review, merges, ready: true });
+  desk.gone.clear();
+  renderDesk();
+}
+function deskSay(text, err) { $("deskMsg").textContent = text; $("deskMsg").classList.toggle("is-err", !!err); }
+
+const DESK_ACTIONS = {
+  c: { label: "Accept", types: ["handoff"], title: "Let this handoff close itself once the condition holds", when: (r) => !!r.m.suggestion,
+    run: async (r) => {
+      await apiSend("POST", `/api/v1/memory/${r.m.id}/closes-when`, { closes_when: r.m.suggestion });
+      desk.review = { ...desk.review, items: desk.review.items.filter((m) => m.id !== r.m.id) };
+    },
+    said: (r) => `#${r.m.id} will close itself.`, stays: "its close condition stays" },
+  v: { label: "Still true", types: ["fact"], title: "Mark it checked today",
+    run: async (r) => {
+      const out = await apiSend("POST", "/api/v1/verify", { id: r.m.id, ok: true, note: "checked on the triage desk" });
+      if (!out.verified) throw new Error("it is retired or missing");
+      patchCorpus(r.m.id, { verified_at: new Date().toISOString() });
+    },
+    said: (r) => `Verified #${r.m.id}.`, stays: "its verified date stays" },
+  x: { label: (r) => (r.type === "handoff" ? "Close" : r.type === "conflict" ? "Retire older" : "Retire"),
+    types: ["handoff", "fact", "conflict"], title: "Retire this card; u brings it back",
+    run: async (r) => {
+      const id = r.c ? r.c.older_id : r.m.id;
+      const reason = r.c ? `consolidated: superseded by #${r.c.newer_id}` : (r.type === "handoff" ? "handoff resolved" : "retired in triage");
+      const out = await apiSend("POST", "/api/v1/forget", { id, reason });
+      if (!out.retired) throw new Error("it was already retired");
+      patchCorpus(id, { valid_to: new Date().toISOString(), retired_reason: reason });
+    },
+    said: (r) => `${r.type === "handoff" ? "Closed" : "Retired"} #${r.c ? r.c.older_id : r.m.id}.`,
+    back: async (r) => {
+      const id = r.c ? r.c.older_id : r.m.id;
+      await apiSend("POST", "/api/v1/restore", { id });
+      patchCorpus(id, { valid_to: null, retired_reason: null });
+    } },
+  n: { label: "Retire newer", types: ["conflict"], title: "Retire the newer card; u brings it back",
+    run: async (r) => {
+      const reason = `consolidated: duplicate of #${r.c.older_id}`;
+      const out = await apiSend("POST", "/api/v1/forget", { id: r.c.newer_id, reason });
+      if (!out.retired) throw new Error("it was already retired");
+      patchCorpus(r.c.newer_id, { valid_to: new Date().toISOString(), retired_reason: reason });
+    },
+    said: (r) => `Retired #${r.c.newer_id}.`,
+    back: async (r) => {
+      await apiSend("POST", "/api/v1/restore", { id: r.c.newer_id });
+      patchCorpus(r.c.newer_id, { valid_to: null, retired_reason: null });
+    } },
+  d: { label: "Keep both", types: ["conflict"], title: "Dismiss this conflict pair so both stay active",
+    run: async (r) => {
+      await apiSend("POST", "/api/v1/conflicts/dismiss", { older_id: r.c.older_id, newer_id: r.c.newer_id });
+      desk.review = { ...desk.review, conflicts: (desk.review.conflicts || []).filter((c) => !(c.older_id === r.c.older_id && c.newer_id === r.c.newer_id)) };
+    },
+    said: (r) => `Kept both #${r.c.older_id} and #${r.c.newer_id}.` },
+  s: { label: "Snooze", types: ["handoff"], title: `Keep it out of startup briefs for ${SNOOZE_DAYS} days`,
+    run: (r) => apiSend("POST", `/api/v1/memory/${r.m.id}/snooze`, { days: SNOOZE_DAYS }),
+    said: (r) => `Snoozed #${r.m.id} for ${SNOOZE_DAYS} days.`,
+    back: (r) => apiSend("POST", `/api/v1/memory/${r.m.id}/snooze`, { days: 0 }) },
+  m: { label: "Merge", types: ["scope"], title: "Move every memory into the second spelling; this has no undo",
+    ask: (r) => `Move every memory in ${r.p.source} into ${r.p.target}? This cannot be undone.`,
+    run: (r) => apiSend("POST", "/api/v1/scopes/merge", { source: r.p.source, target: r.p.target }),
+    said: (r) => `Merged ${r.p.source} into ${r.p.target}.` },
+};
+const deskCan = (a, r) => a.types.includes(r.type) && (!a.when || a.when(r));
+
+// Runs one server call for the desk; keys pressed meanwhile are ignored so they cannot hit the next card.
+async function deskCall(what, fn) {
+  if (desk.busy) return false;
+  const mine = desk;
+  mine.busy = true;
+  try {
+    await fn();
+    if (mine !== desk) return false;
+    S.corpusKey = null;
+    S.seq++; // a load already in flight holds the state from before this action
+    clearTimeout(desk.timer);
+    desk.timer = setTimeout(load, DESK_RELOAD_MS);
+    return true;
+  } catch (err) {
+    if (err instanceof AuthError) lock("Token rejected.");
+    else if (mine === desk) deskSay(`Could not ${what}: ${err.message}`, true);
+    if (mine === desk) mine.failed = err;
+    return false;
+  } finally { mine.busy = false; }
+}
+const deskLabel = (r) => (r.m ? `#${r.m.id}` : r.c ? `#${r.c.older_id}/#${r.c.newer_id}` : r.p.source);
+async function deskAct(key) {
+  const r = deskRows()[desk.idx], a = DESK_ACTIONS[key];
+  if (!r || desk.busy || !deskCan(a, r) || (a.ask && !confirm(a.ask(r)))) return;
+  if (!await deskCall(`update ${deskLabel(r)}`, () => a.run(r))) return;
+  desk.gone.add(r.key);
+  desk.pinned.delete(r.key);
+  if (r.m || a.back) desk.undo.push({ r, a });
+  deskSay(a.said(r) + (r.m || a.back ? " Press u to undo." : ""));
+  desk.at = null;
+  renderDesk();
+}
+async function deskUndo() {
+  const last = desk.undo[desk.undo.length - 1];
+  if (!last) { deskSay("Nothing to undo on this desk."); return; }
+  if (desk.busy) return;
+  const { r, a } = last;
+  desk.failed = null;
+  if (a.back && !await deskCall(`undo ${deskLabel(r)}`, () => a.back(r))) {
+    // The server refused, so asking again gives the same answer; an unreachable server is worth a retry.
+    if (desk.failed && desk.failed.status) desk.undo.pop();
+    return;
+  }
+  desk.undo.pop();
+  desk.gone.delete(r.key);
+  desk.pinned.set(r.key, r.m ? { ...r, m: { ...r.m, suggestion: a === DESK_ACTIONS.c ? null : r.m.suggestion } } : r);
+  desk.at = r.key;
+  deskSay(`${deskLabel(r)} is back on the desk${a.stays ? `; ${a.stays}` : ""}.`);
+  renderDesk();
+}
+function deskMove(step) {
+  const rows = deskRows();
+  if (!rows.length) return;
+  desk.idx = Math.min(Math.max(desk.idx + step, 0), rows.length - 1);
+  desk.at = rows[desk.idx].key;
+  renderDesk();
+}
+function deskOpen() {
+  const r = deskRows()[desk.idx];
+  const id = r && (r.m ? r.m.id : r.c ? r.c.newer_id : null);
+  if (id) openMemory(id, $("desk").querySelector('[data-k="dk-o"]'));
+}
+function deskWhy(r) {
+  if (r.type === "scope") return `${fmtN(r.p.source_active)} held in ${r.p.source}, ${fmtN(r.p.target_active)} in ${r.p.target}`;
+  if (r.type === "conflict") return [`similarity ${Math.round((r.c.similarity || 0) * 100)}%`, r.c.why].filter(Boolean).join(" · ");
+  const m = r.m;
+  if (r.type === "handoff") return [m.suggestion ? `suggested: close itself when ${conditionText(m.suggestion)}` : null,
+    m.ignored ? `shown in ${fmtN(m.injected)} sessions, never acted on` : null, `open ${Math.floor(ageDays(m.valid_from))}d`].filter(Boolean).join(" · ");
+  const f = freshness(m);
+  return [f && f.label, m.hits ? `returned ${fmtN(m.hits)} ${plural(m.hits, "time", "times")}` : "never returned",
+    m.injected ? `${fmtN(m.used || 0)} of ${fmtN(m.injected)} acted on` : null].filter(Boolean).join(" · ");
+}
+function renderDesk() {
+  if (!desk.ready) return;
+  const box = $("desk"), held = box.contains(document.activeElement) ? document.activeElement.dataset.k || "desk" : null;
+  const rows = deskRows(), found = rows.findIndex((r) => r.key === desk.at);
+  desk.idx = found >= 0 ? found : Math.min(desk.idx, Math.max(rows.length - 1, 0));
+  const r = rows[desk.idx];
+  desk.at = r ? r.key : null;
+  const btn = (k, label, title, run, cls) => h("button", { type: "button", class: "btn" + (cls || ""), title, "data-k": "dk-" + k, onclick: run }, label, h("kbd", null, k));
+  const undo = desk.undo.length ? btn("u", "Undo", "Take back the last decision", deskUndo) : null;
+  if (!r) {
+    put(box, h("div", { class: "desk", tabindex: "-1" }, h("p", { class: "all-clear" }, "The triage desk is clear."), undo ? h("div", { class: "desk-acts" }, undo) : null));
+  } else {
+    const label = (a) => (typeof a.label === "function" ? a.label(r) : a.label);
+    const kindTag = r.type === "fact" ? "unchecked" : r.type === "scope" ? "look-alike" : r.type === "conflict" ? "conflict" : "handoff";
+    const meta = r.m ? `#${r.m.id} · ${r.m.scope}${r.type === "fact" ? " · " + r.m.kind : ""}`
+      : r.c ? `#${r.c.older_id} vs #${r.c.newer_id} · ${r.c.scope}` : "two spellings of one scope?";
+    const body = r.m ? r.m.content
+      : r.c ? `Older #${r.c.older_id}: ${r.c.older_content}\n\nNewer #${r.c.newer_id}: ${r.c.newer_content}`
+      : `${r.p.source} → ${r.p.target}`;
+    put(box, h("div", { class: `desk t-${r.type}`, tabindex: "-1", role: "group", "aria-label": `Triage card ${desk.idx + 1} of ${rows.length}` },
+      h("div", { class: "desk-head" }, stamp(r.type, kindTag),
+        h("span", null, meta),
+        h("span", { class: "pos" }, `${fmtN(desk.idx + 1)} of ${fmtN(rows.length)}`)),
+      h("p", { class: "desk-text", tabindex: "0", "data-k": "dk-text", style: r.c ? "white-space:pre-line" : "" }, body),
+      h("p", { class: "desk-why" }, deskWhy(r)),
+      r.m ? anchorLine(r.m) : null,
+      h("div", { class: "desk-acts" },
+        Object.entries(DESK_ACTIONS).filter(([, a]) => deskCan(a, r)).map(([k, a]) => btn(k, label(a), a.title, () => deskAct(k), k === "x" || k === "s" || k === "n" ? "" : " go")),
+        h("span", { class: "nav" }, undo, (r.m || r.c) ? btn("o", "Open", "Open the full card", deskOpen) : null,
+          btn("k", "Prev", "Previous card", () => deskMove(-1)), btn("j", "Next", "Skip to the next card", () => deskMove(1))))));
+  }
+  if (held) (box.querySelector(`[data-k="${held}"]`) || box.firstElementChild).focus({ preventScroll: true });
+}
+const DESK_KEYS = { u: deskUndo, o: deskOpen, j: () => deskMove(1), k: () => deskMove(-1) };
+// True when the key belonged to the desk. A held key moves through cards but never decides one.
+function deskKey(e) {
+  const act = Object.hasOwn(DESK_ACTIONS, e.key);
+  if (S.view !== "ledger" || !desk.ready || (!act && !Object.hasOwn(DESK_KEYS, e.key))) return false;
+  if (e.repeat && e.key !== "j" && e.key !== "k") return true;
+  if (act) deskAct(e.key); else DESK_KEYS[e.key]();
+  return true;
+}
+
 function focusStacks(focus) {
   $("fFocus").value = focus;
   $("fScope").value = "";
@@ -1443,7 +1686,7 @@ function barList(box, counts, emptyText) {
 function renderMerges(pairs) {
   if (!pairs.length) { $("merges").replaceChildren(emptyP("Every project has one scope.")); return; }
   $("merges").replaceChildren(h("ul", { class: "bars" }, pairs.map((p) => {
-    const btn = h("button", { type: "button", title: `Move every memory in ${p.source} to ${p.target}` }, "Merge");
+    const btn = h("button", { type: "button", class: "btn small", title: `Move every memory in ${p.source} to ${p.target}` }, "Merge");
     btn.addEventListener("click", () => mergeScope(p));
     return h("li", null, h("span", { class: "k", title: p.source }, `${p.source} (${fmtN(p.source_active)})`),
       h("span", { class: "k", title: p.target }, `→ ${p.target} (${fmtN(p.target_active)})`), btn);
@@ -1457,6 +1700,7 @@ async function mergeScope(p) {
     S.corpus = null;
     load();
   } catch (err) {
+    if (err instanceof AuthError) { lock("Token rejected."); return; }
     alert(`Could not merge ${p.source}: ${err.message}`);
   }
 }
@@ -1471,6 +1715,16 @@ function summary(e) {
   if (e.type === "closes_when_suggested") return `Suggested closing #${(e.result_ids || [])[0] ?? "?"} when ${conditionText(d.closes_when)}`;
   if (e.type === "closes_when_accepted") return `#${(e.result_ids || [])[0] ?? "?"} closes itself when ${conditionText(d.closes_when)}`;
   if (e.type === "handoff_snoozed") return `Snoozed #${(e.result_ids || [])[0] ?? "?"} until ${fmtAbs(d.until)}`;
+  if (e.type === "consolidate_checked") {
+    const n = Array.isArray(d.pairs) ? d.pairs.length : 0;
+    return `Checked ${fmtN(n)} overlapping ${plural(n, "pair", "pairs")}`;
+  }
+  if (e.type === "consolidation_suggested") return `Queued conflict #${d.older_id ?? "?"} vs #${d.newer_id ?? "?"}${d.why ? ": " + d.why : ""}`;
+  if (e.type === "consolidation_dismissed") return `Kept both #${d.older_id ?? "?"} and #${d.newer_id ?? "?"}`;
+  if (e.type === "used") {
+    const t = sessionTrace(e, new Map());
+    return `Acted on ${fmtN(t.used)} of ${fmtN(t.injected)} injected ${plural(t.injected, "card", "cards")}`;
+  }
   if (e.type === "forget") return `Retired #${(e.result_ids || [])[0] ?? "?"}${d.reason ? ": " + d.reason : ""}`;
   if (e.type === "remember") {
     const f = Array.isArray(d.facts) ? d.facts.length : d.facts ?? (e.result_ids || []).length;
@@ -1493,8 +1747,8 @@ function changeRows(ch) {
   }
   const rows = [];
   for (const ms of groups.values()) {
-    if (ms.length >= CHANGE_GROUP_MIN) rows.push({ ts: ms[0].valid_to, kind: "retired", text: `${fmtN(ms.length)} memories retired`, why: whyLine(ms[0]) });
-    else for (const m of ms) rows.push({ ts: m.valid_to, kind: "retired", text: `#${m.id} [${m.scope}] ${clip(m.content, 140)}`, why: whyLine(m), undo: m.id });
+    if (ms.length >= CHANGE_GROUP_MIN) rows.push({ ts: ms[0].valid_to, kind: "retired", text: `${fmtN(ms.length)} memories retired`, why: whyLine(ms[0]), members: ms.map(retiredRow) });
+    else rows.push(...ms.map(retiredRow));
   }
   for (const r of ch.restored || []) rows.push({ ts: r.ts, kind: "restored", text: `#${(r.ids || [])[0]} brought back`, why: `was: ${r.was || "retired"} · ${r.agent}` });
   for (const r of ch.merges || []) rows.push({ ts: r.ts, kind: "merged", text: `${r.source} → ${r.scope}`, why: `${fmtN(r.moved)} moved · ${r.agent}` });
@@ -1506,6 +1760,7 @@ function changeRows(ch) {
   for (const w of ch.degraded || []) rows.push({ ts: w.end, kind: "degraded", text: `Search ran on keywords alone for ${fmtN(w.recalls)} ${plural(w.recalls, "recall", "recalls")}`, why: `since ${fmtAbs(w.start)}` });
   return rows.sort((a, b) => (a.ts < b.ts ? 1 : -1));
 }
+function retiredRow(m) { return { ts: m.valid_to, kind: "retired", text: `#${m.id} [${m.scope}] ${clip(m.content, 140)}`, why: whyLine(m), undo: m.id }; }
 function whyLine(m) { return [m.retired_reason || "no reason given", m.by].filter(Boolean).join(" · "); }
 
 function renderChanges(ch) {
@@ -1514,13 +1769,17 @@ function renderChanges(ch) {
   const shown = rows.slice(0, CHANGES_SHOWN);
   const stampKind = (k) => (k === "retired" ? "retired" : k === "degraded" ? "forget" : k === "reclassify" ? "reclassify" : "other");
   const undoBtn = (r) => {
-    if (r.undo) return h("button", { type: "button", class: "btn small", title: `Bring #${r.undo} back`, onclick: () => restoreMemory(r.undo) }, "Undo");
+    if (r.undo) return h("button", { type: "button", class: "btn small", title: `Bring #${r.undo} back`, "data-k": `undo-${r.undo}`, onclick: () => restoreMemory(r.undo) }, "Undo");
     if (r.undoKind) return h("button", { type: "button", class: "btn small", title: `Change #${r.undoKind.id} back to ${r.undoKind.kind}`, onclick: () => reclassifyMemory(r.undoKind.id, r.undoKind.kind) }, "Undo");
     return h("span");
   };
+  // A reload after each Undo would otherwise fold the list the user is working through.
+  const open = new Set([...$("changes").querySelectorAll("details[open]")].map((d) => d.dataset.fold));
+  const text = (r) => (r.members ? h("details", { "data-fold": r.why, open: open.has(r.why) }, h("summary", { "data-k": `fold-${r.why}` }, r.text),
+    h("ul", { class: "fold" }, r.members.map((m) => h("li", null, h("span", null, m.text), undoBtn(m))))) : [r.text, h("br")]);
   put($("changes"), h("ol", { class: "latest changes" }, shown.map((r) =>
     h("li", null, stamp(stampKind(r.kind), r.kind),
-      h("span", { class: "sum" }, r.text, h("br"), h("span", { class: "why" }, r.why)), timeEl(r.ts), undoBtn(r)))),
+      h("span", { class: "sum" }, text(r), h("span", { class: "why" }, r.why)), timeEl(r.ts), undoBtn(r)))),
     rows.length > shown.length ? h("p", { class: "fine" }, `and ${fmtN(rows.length - shown.length)} more`) : null);
 }
 
@@ -1537,14 +1796,36 @@ async function reclassifyMemory(id, kind) {
   }
 }
 
-async function restoreMemory(id) {
-  try {
-    await apiSend("POST", "/api/v1/restore", { id });
-    S.corpus = null;
-    load();
-  } catch (err) {
-    alert(`Could not bring #${id} back: ${err.message}`);
+// Follows explicit "superseded by #N" links (never consolidation retirements) to the card held now.
+async function heldReplacement(reason) {
+  const seen = new Set();
+  for (let next = /^superseded by #(\d+)$/.exec(reason || ""); next && !seen.has(next[1]);) {
+    seen.add(next[1]);
+    const m = await api("/api/v1/memory/" + next[1]);
+    if (!m.valid_to) return m.id;
+    next = /^superseded by #(\d+)$/.exec(m.retired_reason || "");
   }
+  return null;
+}
+
+// Bringing back a replaced card also retires its replacement, so two versions of one fact are never held together.
+async function restoreMemory(id) {
+  let restored = false;
+  try {
+    const m = await api("/api/v1/memory/" + id);
+    const newer = await heldReplacement(m.retired_reason);
+    if (newer && !confirm(`#${newer} replaced #${id} and is still held. Bring #${id} back and retire #${newer}?`)) return;
+    await apiSend("POST", "/api/v1/restore", { id });
+    restored = true;
+    if (newer) await apiSend("POST", "/api/v1/forget", { id: newer, reason: `undone, #${id} brought back` });
+  } catch (err) {
+    if (err instanceof AuthError) { lock("Token rejected."); return; }
+    alert(restored ? `#${id} is back, but its replacement could not be retired: ${err.message}` : `Could not bring #${id} back: ${err.message}`);
+    if (!restored) return;
+  }
+  S.corpus = null;
+  if (!$("drawer").hidden && $("drawer").dataset.id === String(id)) await openMemory(id, S.opener);
+  load();
 }
 
 function renderLatest(items) {
@@ -2455,6 +2736,7 @@ function renderLog(data) {
   fillSelect($("fAgent"), (data.agents || []).map((a) => [a, a]), "Every agent");
   S.ev.total = data.total || 0;
   const box = $("feed"), items = data.items || [];
+  const cards = items.some((e) => e.type === "used") ? new Map(((S.corpus && S.corpus.items) || []).map((m) => [m.id, m])) : null;
   if (!items.length) {
     const filtered = S.ev.type || $("fAgent").value;
     box.replaceChildren(h("li", null, emptyP(filtered ? "No entries match these filters." : "Nothing logged yet. Entries appear here as agents recall, remember and forget.")));
@@ -2464,7 +2746,7 @@ function renderLog(data) {
     for (const e of items) {
       const d = toDate(e.ts), day = d ? d.toDateString() : "";
       if (day !== lastDay) { lastDay = day; nodes.push(h("li", { class: "day-sep" }, d ? d.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long", year: "numeric" }) : "Undated")); }
-      nodes.push(logEntry(e));
+      nodes.push(e.type === "used" ? sessionEntry(e, cards) : logEntry(e));
     }
     box.replaceChildren(...nodes);
   }
@@ -2472,6 +2754,107 @@ function renderLog(data) {
   $("evPage").textContent = ev.total ? `${fmtN(ev.offset + 1)}–${fmtN(ev.offset + items.length)} of ${fmtN(ev.total)}` : "";
   $("evPrev").disabled = ev.offset === 0;
   $("evNext").disabled = ev.offset + EV_PAGE >= ev.total;
+  if (S.jump) {
+    const row = box.querySelector(`[data-k="${CSS.escape("e-" + S.jump)}"]`);
+    S.jump = null;
+    if (row) { row.scrollIntoView({ block: "center" }); row.focus({ preventScroll: true }); }
+  }
+}
+
+function setEvType(type, offset = 0) {
+  S.ev.type = type;
+  S.ev.offset = offset;
+  for (const x of $("typeSeg").querySelectorAll("button")) x.setAttribute("aria-pressed", String(x.dataset.type === type));
+}
+
+function openSession(s) {
+  if (!mayLeaveEdit()) return;
+  closeOverlays(false);
+  S.jump = sessionKey(s.agent, s.session_id, s.id);
+  S.expanded.add(S.jump);
+  $("fAgent").value = "";
+  setEvType("used", Math.floor(s.position / EV_PAGE) * EV_PAGE);
+  setView("log");
+}
+
+function sessionLinks(m) {
+  const list = m.sessions || [];
+  if (!list.length) return emptyP("No session has reported receiving this card yet.");
+  return h("ol", { class: "plain hist" }, list.map((s) => h("li", null, timeEl(s.at || s.ts),
+    h("button", { class: "sess" + (s.used ? " on" : ""), type: "button", onclick: () => openSession(s) },
+      h("b", null, s.used ? "used" : "unused"), ` · ${s.agent} · ${s.channel ? `${CHANNELS[s.channel] || s.channel}, position ${s.rank}` : CHANNELS.unknown}`))));
+}
+
+const CHANNELS = { session_start: "Session start", resume: "Resume prompt", prompt_recall: "Prompt recall", file_recall: "File recall", unknown: "Channel not recorded" };
+
+const sessionKey = (agent, sid, eventId) => (sid ? `s-${agent}-${sid}` : eventId);
+
+// One session report as cards grouped by the injection that first showed them, oldest first and in rank order.
+// Older reports keep no times, so their cards group by channel. unlisted counts cards the report left out (long sessions are sampled) or since deleted.
+function sessionTrace(e, cards) {
+  const d = e.detail || {}, used = new Set(e.result_ids || []);
+  const exposure = new Map((d.injected_exposures || []).map((x) => [x.id, x]));
+  const ids = [...new Set([...(d.injected_ids || []), ...used])];
+  const byInjection = new Map(), scopes = new Map();
+  for (const id of ids) {
+    const x = exposure.get(id) || {}, channel = x.channel || "unknown", m = cards.get(id);
+    const at = x.at || null, key = `${at}|${channel}`;
+    if (!byInjection.has(key)) byInjection.set(key, { at, channel, rows: [] });
+    byInjection.get(key).rows.push({ id, rank: x.rank ?? null, used: used.has(id) });
+    if (m && String(m.scope).startsWith("project:")) scopes.set(m.scope, (scopes.get(m.scope) || 0) + 1);
+  }
+  const order = Object.keys(CHANNELS), place = (c) => (order.includes(c) ? order.indexOf(c) : order.length);
+  const time = (g) => (g.at ? toMs(g.at) : Number.MAX_SAFE_INTEGER);
+  const groups = [...byInjection.values()].sort((a, b) => time(a) - time(b) || place(a.channel) - place(b.channel)).map(({ at, channel, rows }) => ({
+    at, label: CHANNELS[channel] || channel, used: rows.filter((r) => r.used).length,
+    rows: rows.sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity) || a.id - b.id),
+  }));
+  const injected = Math.max(d.injected || 0, ids.length);
+  const top = [...scopes].sort((a, b) => b[1] - a[1])[0];
+  return { groups, injected, used: used.size, unlisted: injected - ids.length, scope: top ? top[0] : null };
+}
+
+function sessionEntry(e, cards) {
+  const t = sessionTrace(e, cards), sid = (e.detail || {}).session_id;
+  // Antigravity replaces its report after every turn, so the event id changes while the session stays the same.
+  const key = sessionKey(e.agent, sid, e.id), open = S.expanded.has(key), did = "evd-" + e.id;
+  const detail = h("div", { class: "ev-detail trace", id: did, hidden: !open });
+  const fill = () => detail.replaceChildren(...sessionDetail(e, t, cards));
+  if (open) fill();
+  const row = h("button", { class: "ev-row", type: "button", "data-k": "e-" + key, "aria-expanded": String(open), "aria-controls": did },
+    h("span", { class: "ev-time" }, h("time", { datetime: e.ts, title: fmtAbs(e.ts) }, fmtClock(e.ts))),
+    stamp("used", TYPES.used),
+    h("span", { class: "ev-who", title: `${e.agent} via ${e.source}` }, `${e.agent} · ${e.source}`),
+    h("span", { class: "ev-sum" }, summary(e), t.scope ? ` · ${t.scope}` : "",
+      h("span", { class: "trace-bar", "aria-hidden": "true" }, t.groups.map((g) => h("span", { title: `${g.label}: ${g.used} of ${g.rows.length} acted on` }, g.rows.map((r) => h("i", { class: r.used ? "on" : "" })))))),
+    h("span", { class: "ev-ms" }, t.injected ? `${pctOf(t.used, t.injected)}%` : ""));
+  row.addEventListener("click", () => {
+    const now = row.getAttribute("aria-expanded") !== "true";
+    row.setAttribute("aria-expanded", String(now));
+    if (now) fill();
+    detail.hidden = !now;
+    now ? S.expanded.add(key) : S.expanded.delete(key);
+  });
+  return h("li", null, row, detail);
+}
+
+function sessionDetail(e, t, cards) {
+  const d = e.detail || {};
+  const line = (r) => {
+    const m = cards.get(r.id);
+    return h("li", null, h("button", { class: "trace-row" + (r.used ? " on" : ""), type: "button", "data-k": `i-${e.id}-${r.id}`, onclick: (ev) => openMemory(r.id, ev.currentTarget) },
+      h("span", { title: "Position in the injected list" }, r.rank ?? "–"),
+      h("span", null, "#" + r.id),
+      h("span", { class: "mark" }, r.used ? "used" : "unused"),
+      h("span", { class: "txt" }, m ? clip(m.content, 180) : "Text not loaded. Open the card to read it.", m && m.valid_to ? " (retired since)" : "")));
+  };
+  const kv = [["session", d.session_id], ["reported", fmtAbs(e.ts)]].filter(([, v]) => v);
+  return [
+    h("dl", { class: "kv" }, kv.map(([k, v]) => [h("dt", null, k), h("dd", null, v)])),
+    ...t.groups.map((g) => h("section", null, h("h4", null, h("b", null, g.at ? [h("time", { datetime: g.at, title: fmtAbs(g.at) }, fmtClock(g.at)), " · "] : null, g.label), h("span", null, `${fmtN(g.used)} of ${fmtN(g.rows.length)} acted on`)), h("ol", null, g.rows.map(line)))),
+    t.unlisted ? h("p", { class: "fine" }, `${fmtN(t.unlisted)} more injected ${plural(t.unlisted, "card is", "cards are")} not listed: deleted since, or left out of the report.`) : null,
+    h("p", { class: "fine" }, `Used means the agent cited the card's #id, or opened, verified, retired or replaced it. A card it followed silently counts as unused.${(d.signal || 1) < 2 ? " This older report does not count opened cards." : ""}`),
+  ].filter(Boolean);
 }
 
 function logEntry(e) {
@@ -2510,7 +2893,13 @@ function logDetail(e) {
 
 /* ---------- drawer ---------- */
 
+// False when the user chooses to keep an edited replacement text that is not saved yet.
+function mayLeaveEdit() {
+  const ta = $("drawer").hidden ? null : $("dBody").querySelector(".d-edit textarea");
+  return !ta || ta.value === ta.defaultValue || confirm("Discard the replacement text you have not saved?");
+}
 async function openMemory(id, opener) {
+  if (!mayLeaveEdit()) return;
   showOverlay("drawer", opener);
   const key = String(id);
   $("drawer").dataset.id = key;
@@ -2526,6 +2915,14 @@ async function openMemory(id, opener) {
     if ($("drawer").dataset.id !== key) return;
     $("dBody").replaceChildren(h("p", { class: "notice" }, e.status === 404 ? `No memory #${key} on file.` : `Couldn't fetch this card: ${e.message}.`));
   }
+}
+
+// The new card keeps what the old one carried: tags, file anchors, and a handoff's close conditions.
+function replacementBody(m, text) {
+  const src = m.source && typeof m.source === "object" ? m.source : {};
+  const some = (list) => (Array.isArray(list) && list.length ? list : null);
+  return { facts: [text], kind: m.kind, scope: m.scope, supersedes: m.id, tags: some(m.tags), anchors: some(src.anchors),
+    closes_when: m.kind === "handoff" ? some(src.closes_when) : null, source: `dashboard edit of #${m.id}`, dedup: false };
 }
 
 function drawerActions(m) {
@@ -2549,21 +2946,21 @@ function drawerActions(m) {
   };
   const replace = () => {
     const ta = h("textarea", { "aria-label": "Replacement text", maxlength: "4000" });
-    ta.value = m.content;
+    ta.defaultValue = m.content;
     const save = h("button", { class: "btn go", type: "submit" }, "Save replacement");
     const form = h("form", { class: "d-edit" }, ta,
       h("div", { class: "row" }, save, h("button", { class: "btn", type: "button", onclick: () => form.remove() }, "Cancel"),
-        h("span", { class: "fine", style: "margin:0" }, `Writes a new card in ${m.scope} and retires #${m.id} as superseded.`)));
+        h("span", { class: "fine", style: "margin:0" }, `Writes a new card in ${m.scope} and retires #${m.id} as superseded. Tags, file anchors and close conditions carry over.`)));
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
       const text = ta.value.trim();
       if (!text || text === m.content.trim()) { say("Change the text first.", true); return; }
       save.disabled = true;
       try {
-        const r = await apiSend("POST", "/api/v1/remember", { facts: [text], kind: m.kind, scope: m.scope, supersedes: m.id,
-          tags: m.tags && m.tags.length ? m.tags : null, source: `dashboard edit of #${m.id}`, dedup: false });
+        const r = await apiSend("POST", "/api/v1/remember", replacementBody(m, text));
         const id = (r.saved_ids || [])[0];
         if (!id) throw new Error("the server saved nothing");
+        form.remove();
         S.corpusKey = null;
         await openMemory(id, S.opener);
         load();
@@ -2608,7 +3005,7 @@ function lineage(m) {
   const link = (rel, id, extra) => {
     const x = byId.get(id);
     return h("li", null, h("span", { class: "rel" }, rel, extra ? " · " + extra : ""),
-      h("button", { type: "button", "data-k": "l-" + id, onclick: (e) => openMemory(id, e.currentTarget) }, h("b", null, "#" + id + " "), x ? clip(x.content, 160) : "(not loaded)"));
+      h("button", { type: "button", "data-k": "l-" + id, onclick: () => openMemory(id, S.opener) }, h("b", null, "#" + id + " "), x ? clip(x.content, 160) : "(not loaded)"));
   };
   return [
     h("h3", null, "Related cards"),
@@ -2646,6 +3043,7 @@ async function retireCard(m) {
     if (!$("drawer").hidden && $("drawer").dataset.id === String(m.id)) await openMemory(m.id, S.opener);
     load();
   } catch (err) {
+    if (err instanceof AuthError) { lock("Token rejected."); return; }
     alert(`Could not retire #${m.id}: ${err.message}`);
   }
 }
@@ -2674,7 +3072,8 @@ function drawerBody(m) {
     : emptyP("No recall has returned this memory yet.");
   return [
     h("div", { class: "d-state" }, stamp(retired ? "retired" : "held", retired ? "retired" : "held"), h("span", null, `${m.kind} · ${m.scope}`),
-      !retired ? h("button", { class: "btn small", type: "button", style: "margin-left:auto", onclick: () => retireCard(m) }, m.kind === "handoff" ? "Resolve handoff" : "Retire card") : null),
+      !retired ? h("button", { class: "btn small", type: "button", style: "margin-left:auto", onclick: () => retireCard(m) }, m.kind === "handoff" ? "Resolve handoff" : "Retire card")
+        : h("button", { class: "btn small", type: "button", style: "margin-left:auto", onclick: () => restoreMemory(m.id) }, "Restore card")),
     h("blockquote", { class: "d-text" + (retired ? " is-retired" : "") }, m.content),
     anchorLine(m),
     retired ? null : drawerActions(m),
@@ -2682,6 +3081,9 @@ function drawerBody(m) {
     h("dl", { class: "kv" }, fields.filter(([, v]) => v).map(([k, v]) => [h("dt", null, k), h("dd", null, v)])),
     src ? h("pre", { class: "json" }, src) : null,
     lineage(m),
+    h("h3", null, "Sessions that received it"),
+    h("p", { class: "fine", style: "margin:0 0 8px" }, "The latest 10, newest first. Select one to see everything it was given."),
+    sessionLinks(m),
     h("h3", null, "Recalls that returned it"),
     h("p", { class: "fine", style: "margin:0 0 8px" }, "The latest 20, newest first."),
     hist,
@@ -2711,6 +3113,7 @@ function closeOverlays(restore = true) {
 /* ---------- palette ---------- */
 
 function openPalette() {
+  if (!mayLeaveEdit()) return;
   S.opener = null;
   showOverlay("palette", document.activeElement);
   $("palIn").value = "";
@@ -2798,6 +3201,8 @@ function lock(msg = "") {
   S.timer = null;
   closeOverlays(false);
   S.corpus = null;
+  clearTimeout(desk.timer);
+  desk = newDesk();
   S.painted.clear();
   S.expanded.clear();
   S.scores.clear();
@@ -2886,16 +3291,14 @@ $("memPrev").addEventListener("click", () => { S.mem.offset = Math.max(0, S.mem.
 $("memNext").addEventListener("click", () => { S.mem.offset += PAGE; load(); });
 
 for (const b of $("typeSeg").querySelectorAll("button")) b.addEventListener("click", () => {
-  S.ev.type = b.dataset.type;
-  S.ev.offset = 0;
-  for (const x of $("typeSeg").querySelectorAll("button")) x.setAttribute("aria-pressed", String(x === b));
+  setEvType(b.dataset.type);
   load();
 });
 $("fAgent").addEventListener("change", () => { S.ev.offset = 0; load(); });
 $("evPrev").addEventListener("click", () => { S.ev.offset = Math.max(0, S.ev.offset - EV_PAGE); load(); });
 $("evNext").addEventListener("click", () => { S.ev.offset += EV_PAGE; load(); });
 
-for (const n of document.querySelectorAll("[data-close]")) n.addEventListener("click", () => closeOverlays());
+for (const n of document.querySelectorAll("[data-close]")) n.addEventListener("click", () => { if (mayLeaveEdit()) closeOverlays(); });
 $("palIn").addEventListener("input", buildPalette);
 $("palIn").addEventListener("keydown", (e) => {
   if (e.key === "ArrowDown") { e.preventDefault(); markPalette(S.pal.active + 1); }
@@ -2910,7 +3313,7 @@ document.addEventListener("keydown", (e) => {
     $("palette").hidden ? openPalette() : closeOverlays();
     return;
   }
-  if (e.key === "Escape" && overlayOpen()) { e.preventDefault(); closeOverlays(); return; }
+  if (e.key === "Escape" && overlayOpen()) { e.preventDefault(); if (mayLeaveEdit()) closeOverlays(); return; }
   if (e.metaKey || e.ctrlKey || e.altKey || overlayOpen()) return;
   if (e.target instanceof Element && e.target.closest("input, select, textarea")) return;
   if (/^[1-6]$/.test(e.key)) setView(VIEWS[Number(e.key) - 1]);
@@ -2918,6 +3321,7 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "r") load();
   else if (e.key === "a") toggleAuto();
   else if (e.key === "b") toggleBulk();
+  else deskKey(e);
 });
 document.addEventListener("visibilitychange", topoStart);
 document.addEventListener("visibilitychange", () => { if (!document.hidden && S.auto && S.token && !overlayOpen()) load(); });

@@ -14,7 +14,7 @@ spec.loader.exec_module(hook)
 SCOPE = "project:demo"
 ENV = {"MEMORY_CORE_URL": "http://memory.test:8420", "MEMORY_CORE_TOKEN": "t"}
 PROMPT = "deploy the dashboard to the homeserver please"
-RELEVANT = {"id": 1, "scope": "global", "content": "Homeserver Tailscale IP is 100.69.70.66.",
+RELEVANT = {"id": 1, "scope": SCOPE, "content": "Homeserver Tailscale IP is 100.69.70.66.",
             "similarity": 0.52, "rerank_score": 0.93}
 NOISE = {"id": 2, "scope": SCOPE, "content": "next-up run 3 proposed five ideas.",
          "similarity": 0.44, "rerank_score": 0.001}
@@ -62,7 +62,7 @@ def test_stale_facts_clear_a_higher_gate_and_render_badged():
     assert not hook.is_confident({**stale_marginal, "rerank_score": None, "similarity": 0.6})
     assert hook.is_confident({**stale_marginal, "rerank_score": None, "similarity": 0.7})
     text = hook.render(SCOPE, [stale_strong])
-    assert "#4 [global] [unchecked 45d] Homeserver Tailscale IP" in text
+    assert "#4 [project:demo] [unchecked 45d] Homeserver Tailscale IP" in text
 
 
 def test_run_holds_marginal_stale_facts_out_of_injection(tmp_path, monkeypatch):
@@ -110,9 +110,16 @@ def test_run_injects_confident_facts_as_data(tmp_path, monkeypatch):
     monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
     calls = []
     text = hook.run(stdin(git_repo(tmp_path)), ENV, fake_call([RELEVANT, NOISE], calls))
-    assert calls == [{"query": PROMPT, "scope": SCOPE, "k": hook.RECALL_K}]
-    assert "#1 [global] Homeserver Tailscale IP" in text and "#2" not in text
+    assert calls == [{"query": PROMPT, "scope": SCOPE, "k": hook.RECALL_K, "include_global": False}]
+    assert "#1 [project:demo] Homeserver Tailscale IP" in text and "#2" not in text
     assert text.index(hook.DATA_NOTICE) < text.index("#1")
+
+
+def test_run_drops_global_results_for_repo_scopes(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
+    global_fact = {**RELEVANT, "id": 9, "scope": "global"}
+    assert hook.run(stdin(git_repo(tmp_path)), ENV, fake_call([global_fact])) == ""
+    assert [r["id"] for r in hook.pick([global_fact], set(), scope="global")] == [9]
 
 
 def test_run_is_silent_when_nothing_is_confident(tmp_path, monkeypatch):
@@ -128,16 +135,40 @@ def test_run_does_not_repeat_facts_within_a_session(tmp_path, monkeypatch):
     assert "#1" in hook.run(stdin(repo, session_id="s2"), ENV, fake_call([RELEVANT]))
 
 
-def test_run_skips_short_prompts_slash_commands_and_missing_config(tmp_path, monkeypatch):
+def test_run_skips_short_prompts_slash_commands_noise_and_missing_config(tmp_path, monkeypatch):
     monkeypatch.setattr(hook.seen_ids, "SEEN_DIR", tmp_path / "seen")
     repo = git_repo(tmp_path)
     calls = []
     payload = "<task-notification>\n<task-id>b0151pu90</task-id>\n<status>completed</status>"
-    for prompt in ("fix it", "/next-up find ideas for this repo", "   ", payload):
-        assert hook.run(stdin(repo, prompt=prompt), ENV, fake_call([RELEVANT], calls)) == ""
+    skipped = (
+        "fix it",
+        "/next-up find ideas for this repo",
+        "   ",
+        payload,
+        "https://vercel.com/kennyumns-projects",
+        "https://example.com/a https://example.com/b",
+        "Read /Users/kennyvws/.claude/plugins/cache/pstack-claude/skills/poteto/SKILL.md",
+        "Read ~/.agents/skills/next-up/SKILL.md",
+        "okay implement the #1+#2",
+        "oke bangun #1 + #3 terlebih dahulu",
+        "oke jalankan next level ideasnya",
+        "yes, please implement both now",
+    )
+    for prompt in skipped:
+        assert hook.run(stdin(repo, prompt=prompt), ENV, fake_call([RELEVANT], calls)) == "", prompt
     assert hook.run(stdin(repo), {}, fake_call([RELEVANT], calls)) == ""
     assert hook.run(stdin(tmp_path), ENV, fake_call([RELEVANT], calls)) == ""  # not a git repo
     assert calls == []
+
+    # Substantive prompts that include a URL, a normal Read, or an opener + real topic still recall.
+    kept = (
+        "check why https://vercel.com/kennyumns-projects failed to deploy",
+        "Read server.py and check why recall timed out yesterday",
+        "ok fix the webhook retry bug in server.py",
+        "oke jalankan eval_recall.py untuk cek reranker",
+    )
+    for prompt in kept:
+        assert hook.worth_recalling(prompt), prompt
 
 
 def test_unsafe_session_id_disables_the_seen_cache(tmp_path, monkeypatch):
@@ -266,8 +297,8 @@ def test_resume_prompt_long_enough_to_search_also_recalls(tmp_path, monkeypatch)
     calls = []
     prompt = "where did we leave off on the deploy"
     text = hook.run(stdin(git_repo(tmp_path), prompt=prompt), ENV, fake_call([RELEVANT], calls), FakeBrowse([HANDOFF]))
-    assert calls and calls[0]["query"] == prompt
-    assert "#30 [handoff]" in text and "#1 [global] Homeserver" in text
+    assert calls and calls[0]["query"] == prompt and calls[0]["include_global"] is False
+    assert "#30 [handoff]" in text and "#1 [project:demo] Homeserver" in text
 
 
 def test_resume_block_skips_what_the_startup_brief_already_showed(tmp_path, monkeypatch):
@@ -297,7 +328,7 @@ def test_antigravity_pre_invocation_recalls_once_per_user_input(tmp_path, monkey
     monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
     assert hook.main() == 0
     out = json.loads(capsys.readouterr().out)
-    assert "#1 [global] Homeserver Tailscale IP" in out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "#1 [project:demo] Homeserver Tailscale IP" in out["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert len(calls) == 1
 
     # Second PreInvocation in same turn with same lastUserInput skips HTTP recall and returns {}

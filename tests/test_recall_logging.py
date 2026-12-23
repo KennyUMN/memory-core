@@ -108,3 +108,21 @@ def test_hook_budget_ends_before_the_hook_gives_up():
     source = (Path(server.__file__).parent / "hooks" / "prompt_recall.py").read_text()
     hook_timeout = float(re.search(r"^REQUEST_TIMEOUT = ([\d.]+)", source, re.M).group(1))
     assert server.HOOK_RECALL_BUDGET < hook_timeout
+
+
+@pytest.mark.asyncio
+async def test_recall_include_global_false_excludes_global_rows_and_baseline(db, monkeypatch):
+    monkeypatch.setattr(server.reranker, "api_key", "")
+    global_fact = "Global deploy note for homeserver."
+    db.remember([global_fact], [None], scope="global")
+    async with httpx.AsyncClient(transport=ASGITransport(app=server.app), base_url="http://test") as client:
+        with_global = (await client.post("/api/v1/recall", headers=AUTH, json={
+            "query": "deploy homeserver", "scope": "project:memory-core", "k": 20,
+        })).json()["results"]
+        repo_only = (await client.post("/api/v1/recall", headers=AUTH, json={
+            "query": "deploy homeserver", "scope": "project:memory-core", "k": 20, "include_global": False,
+        })).json()["results"]
+    assert any(r["scope"] == "global" for r in with_global)
+    assert repo_only and all(r["scope"] == "project:memory-core" for r in repo_only)
+    events = db.events(type_="recall")["items"]
+    assert events[0]["baseline_chars"] == events[1]["baseline_chars"] - len(global_fact)

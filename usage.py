@@ -143,11 +143,14 @@ class LoggedDatabase(HandoffReview, MemoryDatabase):
             log.exception("failed to record %s event", type_)
 
     def _baseline_chars(self, scope: Optional[str], kinds: Optional[List[str]],
-                        exclude_kinds=None) -> int:
+                        exclude_kinds=None, include_global: bool = True) -> int:
         sql, params = "SELECT COALESCE(SUM(length(content)), 0) FROM memories WHERE valid_to IS NULL", []
         if scope and scope != "all":
-            sql += " AND scope IN ('global', ?)" if scope != "global" else " AND scope = 'global'"
-            if scope != "global":
+            if scope == "global" or not include_global:
+                sql += " AND scope = ?"
+                params.append(scope)
+            else:
+                sql += " AND scope IN ('global', ?)"
                 params.append(scope)
         excluded = recall_excluded_kinds(scope, kinds, exclude_kinds)
         if kinds:
@@ -167,7 +170,8 @@ class LoggedDatabase(HandoffReview, MemoryDatabase):
                                  include_global=include_global)
         results = self.apply_acted_boost(results)
         self.log_recall(results, query=query, query_embedding=query_embedding, k=k, scope=scope, kinds=kinds,
-                        exclude_kinds=exclude_kinds, latency_ms=(time.perf_counter() - start) * 1000)
+                        exclude_kinds=exclude_kinds, include_global=include_global,
+                        latency_ms=(time.perf_counter() - start) * 1000)
         return results
 
     def recall_candidates(self, query, query_embedding, **filters):
@@ -316,7 +320,8 @@ class LoggedDatabase(HandoffReview, MemoryDatabase):
         return boosted
 
     def log_recall(self, results, *, query, query_embedding, k, scope=None, kinds=None, exclude_kinds=None,
-                   latency_ms=0.0, boost_rerank: Optional[Dict[str, int]] = None, **_filters) -> None:
+                   include_global: bool = True, latency_ms=0.0,
+                   boost_rerank: Optional[Dict[str, int]] = None, **_filters) -> None:
         """Record one recall with the rows the caller actually received."""
         detail: Dict[str, Any] = {}
         if query_embedding is None:
@@ -328,7 +333,7 @@ class LoggedDatabase(HandoffReview, MemoryDatabase):
             scope=scope, query=query, k=k, ids=[r["id"] for r in results],
             top_score=max((r["similarity"] for r in results), default=None),
             served_chars=sum(len(r["content"]) for r in results),
-            baseline_chars=self._baseline_chars(scope, kinds, exclude_kinds),
+            baseline_chars=self._baseline_chars(scope, kinds, exclude_kinds, include_global),
             latency_ms=latency_ms,
             detail=detail or None,
         )
@@ -365,7 +370,8 @@ class LoggedDatabase(HandoffReview, MemoryDatabase):
         A report covers its whole session, so it replaces the one that session sent before.
 
         injected_ids attribute the injection denominator to scope and kind; injected_exposures
-        carry per-id channel and 1-based rank so exposure and position bias can be separated."""
+        carry per-id channel and 1-based rank so exposure and position bias can be separated, plus
+        the time of the injection when the client knows it."""
         exposure_by_id: Dict[int, Dict[str, Any]] = {}
         for item in injected_exposures or []:
             mid = item.get("id")
@@ -374,6 +380,7 @@ class LoggedDatabase(HandoffReview, MemoryDatabase):
                     "id": mid,
                     "channel": str(item.get("channel") or "unknown"),
                     "rank": max(1, int(item.get("rank") or 1)),
+                    **({"at": item["at"]} if item.get("at") else {}),
                 }
         all_injected = sorted(set(injected_ids or []) | set(exposure_by_id))
         known: List[int] = []
@@ -759,6 +766,25 @@ class LoggedDatabase(HandoffReview, MemoryDatabase):
                  for r in rows]
         return {"total": total, "items": items, "agents": agents}
 
+    def _sessions_with(self, memory_id: int, limit: int = 10) -> List[Dict[str, Any]]:
+        """The newest session reports this memory was injected into; position is the row's offset among used events."""
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                """SELECT e.id, e.ts, e.agent, e.result_ids, e.detail,
+                          (SELECT COUNT(*) FROM events n WHERE n.type = 'used' AND n.id > e.id) position
+                   FROM events e WHERE e.type = 'used'
+                     AND (EXISTS (SELECT 1 FROM json_each(e.result_ids) j WHERE j.value = ?)
+                          OR EXISTS (SELECT 1 FROM json_each(e.detail, '$.injected_ids') j WHERE j.value = ?))
+                   ORDER BY e.id DESC LIMIT ?""", (memory_id, memory_id, limit)).fetchall()
+        out = []
+        for r in rows:
+            detail = json.loads(r["detail"])
+            exposure = next((x for x in detail.get("injected_exposures") or [] if x["id"] == memory_id), {})
+            out.append({"id": r["id"], "ts": r["ts"], "agent": r["agent"], "session_id": detail.get("session_id") or "",
+                        "used": memory_id in json.loads(r["result_ids"]), "channel": exposure.get("channel"),
+                        "rank": exposure.get("rank"), "at": exposure.get("at"), "position": r["position"]})
+        return out
+
     def memory_detail(self, memory_id: int) -> Optional[Dict[str, Any]]:
         with self._get_conn() as conn:
             m = conn.execute(
@@ -768,9 +794,10 @@ class LoggedDatabase(HandoffReview, MemoryDatabase):
                 return None
             evs = conn.execute(
                 """SELECT e.id, e.ts, e.type, e.agent, e.query FROM events e
-                   WHERE EXISTS (SELECT 1 FROM json_each(e.result_ids) j WHERE CAST(j.value AS INTEGER) = ?)
+                   WHERE e.type != 'used'
+                     AND EXISTS (SELECT 1 FROM json_each(e.result_ids) j WHERE CAST(j.value AS INTEGER) = ?)
                    ORDER BY e.id DESC LIMIT 20""", (memory_id,)).fetchall()
         hit = self.hit_map().get(memory_id, {"hits": 0, "last_recalled": None})
         acted = self.acted_map().get(memory_id, {"injected": 0, "used": 0})
         return {**dict(m), "tags": json.loads(m["tags"] or "[]"), "source": json.loads(m["source"] or "{}"),
-                **hit, **acted, "events": [dict(e) for e in evs]}
+                **hit, **acted, "events": [dict(e) for e in evs], "sessions": self._sessions_with(memory_id)}

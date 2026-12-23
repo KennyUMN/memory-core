@@ -21,9 +21,9 @@ from typing import Dict, Iterable, List, Optional, Set
 
 ROOT = Path(__file__).resolve().parent
 DEPLOY_FILES = (
-    "backup.py", "config.py", "dashboard.html", "database.py", "embedder.py", "eval_cases.example.json",
-    "eval_compare.py", "eval_recall.py", "handoff_review.py", "requirements.txt", "reranker.py", "server.py", "skills.py",
-    "standing.py", "triage.py", "usage.py",
+    "backfill_anchors.py", "backup.py", "config.py", "consolidate.py", "dashboard.html", "database.py",
+    "embedder.py", "eval_cases.example.json", "eval_compare.py", "eval_recall.py", "handoff_review.py",
+    "requirements.txt", "reranker.py", "server.py", "skills.py", "standing.py", "triage.py", "usage.py",
 )
 # Production config.py keeps its own values for these names (the systemd unit does not set them).
 KEEP_CONFIG = ("EMBEDDING_API_URL", "EMBEDDING_API_KEY", "RERANK_API_URL", "RERANK_API_KEY")

@@ -7,11 +7,14 @@ Suggestions, acceptances, and snoozes are rows in the events table.
 """
 import json
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from database import GIT_BATON_TAG, HANDOFF_KIND, MAX_OPEN_HANDOFFS
 
 SUGGESTED, ACCEPTED, SNOOZED = "closes_when_suggested", "closes_when_accepted", "handoff_snoozed"
+CONFLICT_SUGGESTED = "consolidation_suggested"
+CONFLICT_DISMISSED = "consolidation_dismissed"
+CONSOLIDATE_CHECKED = "consolidate_checked"
 # Shown in this many sessions without any of them acting on it.
 IGNORED_AFTER = 5
 # Mirrors STALE_HANDOFF_DAYS in hooks/session_context.py and dashboard.html.
@@ -97,7 +100,114 @@ class HandoffReview:
                 items.append({**row, **acted.get(h["id"], {"injected": 0, "used": 0}),
                               "suggestion": suggestion, "ignored": ignored})
         items.sort(key=lambda i: (not i["suggestion"], not i["ignored"], i["valid_from"]))
-        return {"items": items, "snoozed": sorted(snoozed, key=lambda s: s["until"])}
+        return {"items": items, "snoozed": sorted(snoozed, key=lambda s: s["until"]),
+                "conflicts": self.pending_conflicts()}
+
+    def restored_ids(self) -> Set[int]:
+        """Memory ids a person ever restored; consolidation skips them so an Undo sticks."""
+        with self._get_conn() as conn:
+            rows = conn.execute("SELECT result_ids FROM events WHERE type = 'restore'").fetchall()
+        return {mid for r in rows for mid in json.loads(r["result_ids"] or "[]")}
+
+    def record_consolidate_checked(self, pairs: Sequence[Tuple[int, int]], scope: Optional[str] = None) -> None:
+        """Record pairs checked by consolidate.py so nightly runs skip them until cooldown."""
+        normalized = sorted({(min(a, b), max(a, b)) for a, b in pairs if a != b})
+        if normalized:
+            ids = sorted({mid for pair in normalized for mid in pair})
+            self._log(CONSOLIDATE_CHECKED, scope=scope, ids=ids, detail={"pairs": [list(p) for p in normalized]})
+
+    def recently_consolidated(self, days: int, now: Optional[datetime] = None) -> Set[Tuple[int, int]]:
+        """Canonical (low_id, high_id) pairs checked by consolidate.py within the last `days` days."""
+        since = ((now or datetime.now(timezone.utc)) - timedelta(days=days)).isoformat()
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT detail FROM events WHERE type = ? AND ts >= ?",
+                (CONSOLIDATE_CHECKED, since),
+            ).fetchall()
+        out: Set[Tuple[int, int]] = set()
+        for r in rows:
+            for pair in json.loads(r["detail"] or "{}").get("pairs") or []:
+                if isinstance(pair, list) and len(pair) == 2 and all(isinstance(x, int) for x in pair):
+                    out.add((min(pair[0], pair[1]), max(pair[0], pair[1])))
+        return out
+
+    def suggest_conflict(self, older_id: int, newer_id: int, similarity: float,
+                         why: str = "", scope: Optional[str] = None) -> None:
+        """Queue an ambiguous overlapping pair for human triage; retires neither memory."""
+        if older_id == newer_id:
+            return
+        self._log(CONFLICT_SUGGESTED, scope=scope, ids=[older_id, newer_id],
+                  detail={"older_id": older_id, "newer_id": newer_id,
+                          "similarity": round(float(similarity), 4), "why": why[:120]})
+
+    def dismiss_conflict(self, older_id: int, newer_id: int) -> bool:
+        """Mark a suggested conflict pair as intentionally kept together."""
+        if older_id == newer_id or older_id < 1 or newer_id < 1:
+            raise ValueError("conflict dismissal needs two distinct positive memory ids")
+        pair = (min(older_id, newer_id), max(older_id, newer_id))
+        self._log(CONFLICT_DISMISSED, ids=list(pair), detail={"older_id": pair[0], "newer_id": pair[1]})
+        return True
+
+    def dismissed_conflicts(self) -> Set[Tuple[int, int]]:
+        """Canonical pairs a person marked keep-both on the triage desk."""
+        with self._get_conn() as conn:
+            rows = conn.execute("SELECT detail FROM events WHERE type = ?", (CONFLICT_DISMISSED,)).fetchall()
+        out: Set[Tuple[int, int]] = set()
+        for r in rows:
+            d = json.loads(r["detail"] or "{}")
+            a, b = d.get("older_id"), d.get("newer_id")
+            if isinstance(a, int) and isinstance(b, int) and a != b:
+                out.add((min(a, b), max(a, b)))
+        return out
+
+    def suggested_conflict_pairs(self) -> Set[Tuple[int, int]]:
+        """Canonical pairs currently queued as pending conflicts."""
+        return {(min(c["older_id"], c["newer_id"]), max(c["older_id"], c["newer_id"])) for c in self.pending_conflicts()}
+
+    def pending_conflicts(self) -> List[Dict[str, Any]]:
+        """Suggested conflict pairs where both memories are still active and the pair was not dismissed."""
+        dismissed = self.dismissed_conflicts()
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT id, scope, detail FROM events WHERE type = ? ORDER BY id ASC",
+                (CONFLICT_SUGGESTED,),
+            ).fetchall()
+            latest: Dict[Tuple[int, int], Dict[str, Any]] = {}
+            for r in rows:
+                d = json.loads(r["detail"] or "{}")
+                oid, nid = d.get("older_id"), d.get("newer_id")
+                if not (isinstance(oid, int) and isinstance(nid, int) and oid != nid):
+                    continue
+                key = (min(oid, nid), max(oid, nid))
+                if key in dismissed:
+                    continue
+                latest[key] = {"older_id": oid, "newer_id": nid, "scope": r["scope"],
+                               "similarity": d.get("similarity") or 0.0, "why": d.get("why") or ""}
+            if not latest:
+                return []
+            needed = sorted({mid for pair in latest for mid in pair})
+            marks = ",".join("?" * len(needed))
+            active = {
+                r["id"]: dict(r) for r in conn.execute(
+                    f"SELECT id, kind, scope, content, valid_from FROM memories "
+                    f"WHERE valid_to IS NULL AND id IN ({marks})", needed
+                ).fetchall()
+            }
+        out: List[Dict[str, Any]] = []
+        for entry in latest.values():
+            older, newer = active.get(entry["older_id"]), active.get(entry["newer_id"])
+            if not (older and newer):
+                continue
+            out.append({
+                "older_id": older["id"], "newer_id": newer["id"],
+                "scope": newer["scope"] or entry["scope"],
+                "similarity": entry["similarity"], "why": entry["why"],
+                "older_kind": older["kind"], "newer_kind": newer["kind"],
+                "older_content": older["content"], "newer_content": newer["content"],
+                "older_valid_from": older["valid_from"], "newer_valid_from": newer["valid_from"],
+            })
+        out.sort(key=lambda c: (-c["similarity"], -c["newer_id"]))
+        return out
 
     def _latest(self, type_: str, key: str) -> Dict[int, Any]:
         """The newest value of one detail field per memory, over all events of a type."""

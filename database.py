@@ -50,6 +50,59 @@ STALE_DAYS = 30
 MAX_ANCHORS = 3
 MAX_ANCHOR_PATH_CHARS = 500
 MAX_ANCHOR_CONTAINS_CHARS = 200
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_ANCHOR_EXTS = (
+    "py|ts|tsx|js|jsx|mjs|cjs|html|css|scss|json|md|yml|yaml|toml|sql|sh|bash|zsh"
+    "|go|rs|java|kt|swift|rb|php|c|cc|cpp|h|hpp|vue|svelte|astro|tex|tf|ini|cfg"
+)
+_FILE_PATH_RE = re.compile(
+    rf"(?<![A-Za-z0-9_./~:@-])(?:\./)?"
+    rf"((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:{_ANCHOR_EXTS}))"
+    rf"(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_])"
+)
+
+
+def normalize_anchor_path(path: str) -> str:
+    """Normalized POSIX-style path for anchor comparison; empty when invalid or traversal-only."""
+    raw = str(path or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    while raw.startswith("./"):
+        raw = raw[2:]
+    collapsed = str(PurePosixPath(raw))
+    return "" if collapsed in ("", ".", "..") else collapsed
+
+
+def extract_file_anchors(text: str, limit: int = MAX_ANCHORS) -> List[Dict[str, str]]:
+    """Extract repo-relative file paths named in text as {path} anchors (zero-LLM, conservative)."""
+    cleaned = _URL_RE.sub(" ", str(text or ""))
+    seen: set = set()
+    out: List[Dict[str, str]] = []
+    for match in _FILE_PATH_RE.finditer(cleaned):
+        norm = normalize_anchor_path(match.group(1))
+        if not norm or norm.startswith(("/", "~")) or ".." in PurePosixPath(norm).parts:
+            continue
+        if len(norm) > MAX_ANCHOR_PATH_CHARS or norm in seen:
+            continue
+        seen.add(norm)
+        out.append({"path": norm})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _anchor_match_score(anchor_path: str, target: str) -> int:
+    """3 for exact path match, 2 for directory prefix, 1 for bare-filename suffix, 0 otherwise."""
+    ap = normalize_anchor_path(anchor_path)
+    if not ap or not target:
+        return 0
+    if ap == target:
+        return 3
+    if target.startswith(ap.rstrip("/") + "/"):
+        return 2
+    if "/" not in ap and target.endswith("/" + ap):
+        return 1
+    return 0
 
 
 def clean_anchors(raw: Any) -> List[Dict[str, str]]:
@@ -447,7 +500,8 @@ class MemoryDatabase:
         source: Optional[Dict[str, Any]] = None,
         created_by: str = "system",
         duplicate_threshold: float = DUPLICATE_THRESHOLD,
-        dedup: bool = True
+        dedup: bool = True,
+        auto_anchor: bool = True,
     ) -> Dict[str, Any]:
         scope = self.resolve_scope(scope)
         now = datetime.now(timezone.utc).isoformat()
@@ -510,13 +564,19 @@ class MemoryDatabase:
                 if not clean_content:
                     continue
 
+                row_source_str = source_str
+                if auto_anchor and not anchors and scope.startswith("project:") and kind not in (*BULK_KINDS, HANDOFF_KIND):
+                    inferred = extract_file_anchors(clean_content)
+                    if inferred:
+                        row_source_str = json.dumps({**clean_source, "auto_anchors": inferred})
+
                 if emb is None:
                     # Embedder down / embedding missing: store with embedding NULL, skip dedup
                     cur = conn.execute("""
                         INSERT INTO memories (
                             kind, scope, content, embedding, source, tags, created_by, valid_from, valid_to, verified_at, retired_reason
                         ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, NULL, NULL, NULL)
-                    """, (kind, scope, clean_content, source_str, tags_str, created_by, now))
+                    """, (kind, scope, clean_content, row_source_str, tags_str, created_by, now))
                     new_id = cur.lastrowid
                     saved_ids.append(new_id)
                     pending_embedding_ids.append(new_id)
@@ -559,7 +619,7 @@ class MemoryDatabase:
                     INSERT INTO memories (
                         kind, scope, content, embedding, source, tags, created_by, valid_from, valid_to, verified_at, retired_reason
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
-                """, (kind, scope, clean_content, emb_blob, source_str, tags_str, created_by, now))
+                """, (kind, scope, clean_content, emb_blob, row_source_str, tags_str, created_by, now))
                 new_id = cur.lastrowid
                 saved_ids.append(new_id)
 
@@ -808,6 +868,53 @@ class MemoryDatabase:
             source = {**json.loads(row["source"] or "{}"), "closes_when": cleaned}
             conn.execute("UPDATE memories SET source = ? WHERE id = ?", (json.dumps(source), memory_id))
             return {"id": memory_id, "scope": row["scope"], "closes_when": cleaned}
+
+    def by_anchor(
+        self,
+        scope: str,
+        path: str,
+        limit: int = 5,
+        exclude_ids: Sequence[int] = (),
+    ) -> List[Dict[str, Any]]:
+        """Active non-bulk, non-handoff memories in `scope` anchored to `path`, best match first."""
+        target = normalize_anchor_path(path)
+        resolved = self.resolve_scope(scope)
+        if not target or not resolved:
+            return []
+        excluded = (*BULK_KINDS, HANDOFF_KIND)
+        skip = set(exclude_ids)
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT id, kind, scope, content, source, tags, created_by, valid_from, verified_at "
+                f"FROM memories WHERE valid_to IS NULL AND scope = ? "
+                f"AND kind NOT IN ({','.join('?' * len(excluded))}) "
+                "AND (source LIKE '%\"anchors\"%' OR source LIKE '%\"auto_anchors\"%') ORDER BY id DESC",
+                (resolved, *excluded),
+            ).fetchall()
+        matched: List[Tuple[int, int, int, int, Dict[str, Any]]] = []
+        for r in rows:
+            if r["id"] in skip:
+                continue
+            source = json.loads(r["source"] or "{}")
+            best_score, best_explicit, best_anchor = 0, 0, ""
+            if isinstance(source, dict):
+                for key, explicit in (("anchors", 1), ("auto_anchors", 0)):
+                    for anchor in source.get(key) or []:
+                        if not isinstance(anchor, dict):
+                            continue
+                        score = _anchor_match_score(anchor.get("path") or "", target)
+                        if (score, explicit) > (best_score, best_explicit):
+                            best_score, best_explicit, best_anchor = score, explicit, anchor["path"]
+            if best_score > 0:
+                priority = 1 if r["kind"] in ("decision", "procedure", "core") else 0
+                matched.append((best_score, best_explicit, priority, r["id"], {
+                    "id": r["id"], "kind": r["kind"], "scope": r["scope"], "content": r["content"],
+                    "source": source, "tags": json.loads(r["tags"] or "[]"),
+                    "created_by": r["created_by"], "valid_from": r["valid_from"],
+                    "verified_at": r["verified_at"], "matched_anchor": best_anchor,
+                }))
+        matched.sort(key=lambda t: (-t[0], -t[1], -t[2], -t[3]))
+        return [item for _, _, _, _, item in matched[:limit]]
 
     def needs_check(self, scope: Optional[str] = None, limit: int = 3,
                     stale_days: int = STALE_DAYS, include_global: bool = True) -> List[Dict[str, Any]]:

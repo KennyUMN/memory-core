@@ -11,7 +11,9 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from session_context import DATA_NOTICE
 
-INJECTED_ID = re.compile(r"(?m)^\s+#(\d+)\b")
+INJECTED_ID = re.compile(r"(?m)^(?:\s+|-\s+Standing brief\s+)#(\d+)\b")
+STANDING_HEADER = re.compile(r"^- Standing brief\b")
+BRACKET_CITES = re.compile(r"\[([^\]]*#\d+[^\]]*)\]")
 CITED_ID = re.compile(r"#(\d+)\b")
 ACTION_MARKERS = ("memory_forget", "memory_verify", "/api/v1/forget", "/api/v1/verify")
 ACTION_ID = re.compile(r"""\b(?:id|memory_id)["']?\s*[:=]\s*(\d+)""")
@@ -19,6 +21,7 @@ SUPERSEDES_ID = re.compile(r"""supersedes["']?\s*[:=]\s*(\d+)""")
 OPENED_IDS = re.compile(r"\bids\W{1,8}?\[([\d,\s]+)\]")
 # Sent with each report, so the server can tell reports that count memory_get (2) from older ones (1).
 SIGNAL_VERSION = 2
+TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)")
 SAVED_IDS = re.compile(r"""saved_ids\\*["']?\s*:\s*\[([\d,\s]*)\]""")
 
 
@@ -52,6 +55,8 @@ def _block_channel(line: str) -> Optional[str]:
     stripped = line.lstrip()
     if stripped.startswith("memory-core recall for this prompt ("):
         return "prompt_recall"
+    if stripped.startswith("memory-core notes for "):
+        return "file_recall"
     if stripped.startswith("memory-core resume context ("):
         return "resume"
     if stripped.startswith("memory-core ("):
@@ -59,26 +64,49 @@ def _block_channel(line: str) -> Optional[str]:
     return None
 
 
-def _injected_exposures(entry: dict) -> List[Tuple[int, str, int]]:
+def _injected_exposures_and_citations(entry: dict) -> Tuple[List[Tuple[int, str, int]], Dict[int, int]]:
     if entry.get("type") != "attachment":
-        return []
+        return [], {}
     found: List[Tuple[int, str, int]] = []
+    citations: Dict[int, int] = {}
     for s in _strings(entry.get("attachment")):
         if DATA_NOTICE not in s:
             continue
         channel = "unknown"
         rank = 0
+        in_standing = False
+        standing_id: Optional[int] = None
         for line in s.splitlines():
             ch = _block_channel(line)
             if ch is not None:
                 channel = ch
                 rank = 0
+                in_standing = False
+                standing_id = None
                 continue
+            if STANDING_HEADER.match(line):
+                in_standing = True
+                standing_id = None
+            elif line.startswith("- "):
+                in_standing = False
+                standing_id = None
             m = INJECTED_ID.match(line)
             if m:
+                mid = int(m.group(1))
                 rank += 1
-                found.append((int(m.group(1)), channel, rank))
-    return found
+                found.append((mid, channel, rank))
+                if in_standing:
+                    standing_id = mid
+            if in_standing and standing_id is not None:
+                for block in BRACKET_CITES.findall(line):
+                    for cid in _ints(CITED_ID.findall(block)):
+                        if cid != standing_id:
+                            citations.setdefault(cid, standing_id)
+    return found, citations
+
+
+def _injected_exposures(entry: dict) -> List[Tuple[int, str, int]]:
+    return _injected_exposures_and_citations(entry)[0]
 
 
 def _assistant_refs(entry: dict) -> Set[int]:
@@ -107,7 +135,7 @@ def from_antigravity(entry: dict) -> dict:
     """The Claude Code shape of one Antigravity transcript entry; any other entry comes back unchanged."""
     kind, content = entry.get("type"), entry.get("content") or ""
     if kind == "SYSTEM_MESSAGE" and entry.get("source") == "SYSTEM_SDK":
-        return {"type": "attachment", "attachment": {"content": [content]}}
+        return {"type": "attachment", "attachment": {"content": [content]}, "timestamp": entry.get("created_at")}
     if kind == "PLANNER_RESPONSE":
         parts: List[dict] = [{"type": "text", "text": content}]
         for call in entry.get("tool_calls") or []:
@@ -120,10 +148,17 @@ def from_antigravity(entry: dict) -> dict:
     return entry
 
 
+def _exposure(mid: int, channel: str, rank: int, timestamp: Any) -> Dict[str, Any]:
+    """One exposure; the time is left out when malformed, because the server would reject the whole report."""
+    timed = isinstance(timestamp, str) and TIMESTAMP.fullmatch(timestamp)
+    return {"id": mid, "channel": channel, "rank": rank, **({"at": timestamp} if timed else {})}
+
+
 def used_with_exposures(lines: Iterable[str]) -> Tuple[List[int], List[int], List[Dict[str, Any]]]:
-    """(used, injected, exposures) for one transcript; exposures carry first-seen channel and 1-based rank."""
+    """(used, injected, exposures) for one transcript; exposures carry first-seen channel, 1-based rank and time."""
     injected: Set[int] = set()
     exposures_by_id: Dict[int, Dict[str, Any]] = {}
+    standing_citations: Dict[int, int] = {}
     used: Set[int] = set()
     own: Set[int] = set()
     for line in lines:
@@ -134,10 +169,18 @@ def used_with_exposures(lines: Iterable[str]) -> Tuple[List[int], List[int], Lis
         if not isinstance(entry, dict):
             continue
         entry = from_antigravity(entry)
-        for mid, channel, rank in _injected_exposures(entry):
+        exposures, citations = _injected_exposures_and_citations(entry)
+        for mid, channel, rank in exposures:
             injected.add(mid)
-            exposures_by_id.setdefault(mid, {"id": mid, "channel": channel, "rank": rank})
-        used |= _assistant_refs(entry) & injected
+            exposures_by_id.setdefault(mid, _exposure(mid, channel, rank, entry.get("timestamp")))
+        for cid, parent in citations.items():
+            standing_citations.setdefault(cid, parent)
+        refs = _assistant_refs(entry)
+        used |= refs & injected
+        for ref in refs - injected - own:
+            parent = standing_citations.get(ref)
+            if parent is not None and parent in injected:
+                used.add(parent)
         if entry.get("type") == "user":
             own |= {i for m in SAVED_IDS.findall(line) for i in _ints(re.findall(r"\d+", m))}
     kept = sorted(injected - own)

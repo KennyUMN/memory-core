@@ -17,7 +17,7 @@ I run it on a home server and use it daily across agents, so a fact one agent le
 - **Write hygiene**: near-duplicate detection on `remember` (cosine ≥ 0.90 within a scope, skipped when dedup=True), write-time `conflict_candidates` (cosine 0.62–0.89 within a scope) so agents catch and retire contradicted facts immediately, explicit `supersedes` for replacing old facts (rejected with 409 if the target is missing or already retired), soft-delete with a reason on `forget` (persisted in `retired_reason`), and automatic redaction of API keys, AWS keys, PEM private keys, and tokens before storage.
 - **Resilient embeddings**: nullable embeddings allow saving memories when the embedder is unavailable (tracking pending row IDs for backfill via `missing_embeddings` and `set_embedding`).
 - **Per-agent auth and usage log**: each agent gets its own bearer token; every recall, context pack, remember, verify, and forget is logged with the agent name, so the dashboard shows who uses what.
-- **Dashboard** at `/dashboard` for browsing memories, usage, and history, resolving open handoffs, and retiring outdated or duplicate cards.
+- **Dashboard** at `/dashboard` for browsing memories, usage, and history, replaying which cards each session was given, when, and which it acted on (Log, Sessions; also linked from each card), resolving open handoffs, and retiring outdated or duplicate cards.
 - **Backups**: `backup.py` takes a consistent SQLite snapshot and keeps the newest 14.
 
 ## Session-start brief
@@ -54,13 +54,27 @@ Wire the same script to `SubagentStart` to brief Claude Code subagents, which st
 
 ## Prompt recall
 
-`hooks/prompt_recall.py` runs on Claude Code's `UserPromptSubmit`, so agents get the facts that match a prompt without deciding to call `memory_recall`. It recalls in the repo scope (global facts included) and injects at most three facts whose cross-encoder `rerank_score` is at least 0.5, falling back to cosine similarity of 0.5 when the reranker is off or too slow: the hook gives up after 3 s, so the server stops waiting for the reranker 2.5 s into a hook request and answers in fused order. A fact unchecked for 30+ days, or whose file anchor no longer holds in this checkout (badged `[anchor moved: path]`), must clear 0.75 (cosine 0.65). Facts already injected earlier in the session are not repeated, and prompts under 20 characters or starting with `/` are skipped. A resume prompt ("lanjut", "continue", "where did we leave off", up to three extra words) injects the repo's open handoffs and its five newest memories, plus the usual recall when the prompt is long enough to search. The SessionStart brief records the ids it shows, so neither hook repeats them. A compaction fires SessionStart with source `compact`: the hook clears the session's record, because the summary dropped what was injected, and re-sends only the open handoffs, so prompt recall brings other facts back when a later prompt matches them. Match `compact` in the SessionStart hook as shown above. Requests carry `X-Memory-Source: hook`, so these automatic recalls stay out of the dashboard's weak-query list. Like the brief, it prints nothing when nothing matches and always exits 0.
+`hooks/prompt_recall.py` runs on Claude Code's `UserPromptSubmit`, so agents get the facts that match a prompt without deciding to call `memory_recall`. It recalls in the repo scope (`include_global=false`, keeping noisy global facts out) and injects at most three facts whose cross-encoder `rerank_score` is at least 0.5, falling back to cosine similarity of 0.5 when the reranker is off or too slow: the hook gives up after 3 s, so the server stops waiting for the reranker 2.5 s into a hook request and answers in fused order. A fact unchecked for 30+ days, or whose file anchor no longer holds in this checkout (badged `[anchor moved: path]`), must clear 0.75 (cosine 0.65). Facts already injected earlier in the session are not repeated, and short prompts (under 20 characters), slash commands, harness payloads, bare URLs, plugin-read instructions, and short confirmations are skipped. A resume prompt ("lanjut", "continue", "where did we leave off", up to three extra words) injects the repo's open handoffs and its five newest memories, plus the usual recall when the prompt is long enough to search. The SessionStart brief records the ids it shows, so neither hook repeats them. A compaction fires SessionStart with source `compact`: the hook clears the session's record, because the summary dropped what was injected, and re-sends only the open handoffs, so prompt recall brings other facts back when a later prompt matches them. Match `compact` in the SessionStart hook as shown above. Requests carry `X-Memory-Source: hook`, so these automatic recalls stay out of the dashboard's weak-query list. Like the brief, it prints nothing when nothing matches and always exits 0.
 
 ```json
 {
   "hooks": {
     "UserPromptSubmit": [
       { "hooks": [ { "type": "command", "command": "python3 /path/to/memory-core/hooks/prompt_recall.py", "timeout": 5 } ] }
+    ]
+  }
+}
+```
+
+## File recall
+
+`hooks/file_recall.py` runs on Claude Code's `PreToolUse` (`Read|Edit|Write|MultiEdit`), so agents get memories anchored to a file right before opening or editing it. It resolves the target path relative to the repo root and queries `GET /api/v1/anchors` (a sub-10 ms SQLite lookup with no embedding or reranker call), skipping muted facts, files outside the repo, and files or ids already shown in the session. Writing a `project:*` fact, decision, or procedure without explicit `anchors` automatically extracts repo-relative file paths into `source.auto_anchors` (keeping explicit `source.anchors` auto-verification separate); run `python backfill_anchors.py` once on the server to populate existing memories.
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Read|Edit|Write|MultiEdit", "hooks": [ { "type": "command", "command": "python3 /path/to/memory-core/hooks/file_recall.py", "timeout": 3 } ] }
     ]
   }
 }
@@ -141,12 +155,22 @@ python triage.py --force              # recheck tasks within the 7-day cooldown
 45 2 * * * cd ~/stacks/memory-core && venv/bin/python triage.py    # nightly cron
 ```
 
+## Nightly consolidation
+
+`consolidate.py` sweeps same-scope active memories whose embeddings score at least 0.72 (the band where write-time `conflict_candidates` often go unretired) using the same zero-retention chat endpoint as `standing.py`. Clear updates (`supersede_old`) or pure repeats (`duplicate_keep_older`) are soft-retired with a reason citing the kept `#id`, so Chronicle Undo reverses any mistake; memories a person ever restored are skipped permanently. Ambiguous overlaps are queued onto the dashboard triage desk (retire older, retire newer, or keep both), and confirmed distinct pairs are cached for 30 days. Run it after `triage.py` and before `standing.py`:
+
+```bash
+python consolidate.py --dry-run          # print verdicts without retiring or queuing anything
+python consolidate.py --scope project:x  # one scope
+python consolidate.py --force            # recheck pairs within the 30-day cooldown
+```
+
 ## Handoff review
 
-The dashboard's "Needs you" section lists manual handoffs that need a decision: those with a suggested `closes_when`, those shown in 5 or more sessions that never acted on them, and those open for 14+ days.
+The dashboard's "Needs you" section opens with the triage desk: one queue, one full card at a time. Handoffs come first, then look-alike scopes, then facts unchecked for 30+ days, the most returned first. Keys: `c` accept, `v` still true, `x` close or retire, `s` snooze, `m` merge, `u` undo, `o` open, `j`/`k` next and previous. Undo reverses a close, retire, or snooze; after an accept or verify it only brings the card back, and a scope merge has no undo. The desk takes manual handoffs that need a decision: those with a suggested `closes_when`, those shown in 5 or more sessions that never acted on them, and those open for 14+ days.
 
 - **Accept** attaches the suggested conditions exactly as shown. Until then a suggestion changes nothing.
-- **Close** retires the handoff. Undo is under "Changed on its own".
+- **Close** retires the handoff. Undo with `u`, under "Changed on its own", or with **Restore card** on the retired card. Restoring a card that was replaced also retires its replacement, after a confirmation.
 - **Snooze** keeps it out of startup briefs and resume prompts for 7 days, after which it comes back by itself. **Wake** ends a snooze early. Explicit recall still finds a snoozed handoff.
 
 Startup briefs also list ignored handoffs after all others, so the three visible places go to work that still gets picked up. Git batons are never ranked down, and a handoff back from a snooze keeps its normal place for a week.

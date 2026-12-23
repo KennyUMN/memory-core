@@ -21,7 +21,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import closes_when  # noqa: E402
@@ -31,13 +31,14 @@ import seen_ids  # noqa: E402
 REQUEST_TIMEOUT = 3.0
 GIT_TIMEOUT = 2.0
 PACK_K = 5
-MAX_CONTEXT_CHARS = 2400
+MAX_CONTEXT_CHARS = 3200
 MAX_SUBAGENT_CHARS = 1200
 # Built-in helpers whose work never depends on this repo.
 SKIPPED_SUBAGENTS = {"claude-code-guide", "statusline-setup", "web-fetch"}
 MAX_HANDOFFS_SHOWN = 3
 MAX_FACT_CHARS = 160
-MAX_STANDING_CHARS = 240
+MAX_STANDING_CHARS = 1500
+MAX_SUBAGENT_STANDING_CHARS = 650
 CHARS_PER_TOKEN = 4
 CLIP_HINT = "Lines ending in [~N tok] are cut short; memory_get(ids) returns the full text."
 # Quoted facts were written by other agents, so they must never read as orders.
@@ -169,6 +170,44 @@ def _format_handoff(h: Dict[str, Any], host: Optional[str]) -> str:
     return f"  #{h['id']}{by}{handoff_age_tag(h)}{elsewhere} {_clip(h['content'])}"
 
 
+def _summarized_ids(standing: Optional[Dict[str, Any]]) -> Set[int]:
+    """Fact ids already folded into a standing brief's source.fact_ids."""
+    if not isinstance(standing, dict):
+        return set()
+    source = standing.get("source")
+    raw = source.get("fact_ids") if isinstance(source, dict) else None
+    if not isinstance(raw, list):
+        return set()
+    return {mid for mid in raw if isinstance(mid, int) and not isinstance(mid, bool)}
+
+
+def _standing_lines(standing: Dict[str, Any], limit: int = MAX_STANDING_CHARS) -> Tuple[List[str], bool]:
+    """Bullet lines of a standing brief, prefixed on line 1 with '  #<id>' for seen_ids/recall_use."""
+    bullets = [_flat(line) for line in str(standing.get("content") or "").splitlines()]
+    bullets = [line for line in bullets if line]
+    if not bullets:
+        return [], False
+    full = "\n".join(bullets)
+    prefix = f"  #{standing['id']} "
+    kept: List[str] = []
+    used = 0
+    clipped = False
+    for idx, bullet in enumerate(bullets):
+        lead = prefix if idx == 0 else "    "
+        cost = len(bullet) + (1 if kept else 0)
+        if kept and used + cost > limit:
+            clipped = True
+            break
+        if not kept and len(bullet) > limit:
+            kept.append(f"{lead}{bullet[:limit - 1]}… [~{math.ceil(len(full) / CHARS_PER_TOKEN)} tok]")
+            return kept, True
+        kept.append(f"{lead}{bullet}")
+        used += cost
+    if clipped:
+        kept[-1] = f"{kept[-1]} … [~{math.ceil(len(full) / CHARS_PER_TOKEN)} tok]"
+    return kept, clipped
+
+
 def render(scope: str, pack: Dict[str, Any], host: Optional[str] = None, handoffs_only: bool = False) -> str:
     """The startup brief text, or "" when nothing in the pack needs attention.
 
@@ -180,16 +219,24 @@ def render(scope: str, pack: Dict[str, Any], host: Optional[str] = None, handoff
     cwd = pack.get("_cwd_anchor_root") or ""  # run() sets this so anchored_tag can resolve relative paths
     similar = [s["scope"] for s in (pack.get("scope_hint") or {}).get("similar_scopes", [])]
     handoffs = [h for h in (pack.get("open_handoffs") or []) if h.get("scope") in (None, scope)]
-    memories = [m for m in (pack.get("memories") or []) if m.get("scope") == scope]
     stale = pack.get("to_verify") or []
     standing = pack.get("standing_answer")
     if handoffs_only:
         memories, stale, standing = [], [], None
+    else:
+        summarized = _summarized_ids(standing)
+        memories = [m for m in (pack.get("memories") or [])
+                    if m.get("scope") == scope and m.get("id") not in summarized]
 
-    if not (similar or handoffs or memories or stale or standing):
+    standing_lines, standing_clipped = _standing_lines(standing) if standing else ([], False)
+    if not (similar or handoffs or memories or stale or standing_lines):
         return ""
 
     shown_handoffs = handoffs if handoffs_only else handoffs[:MAX_HANDOFFS_SHOWN]
+    standing_header = (
+        f"- Standing brief (summary of {len(_summarized_ids(standing))} repo facts, "
+        f"{str(standing.get('valid_from', ''))[:10]}):"
+    ) if standing_lines else None
     sections: List[Dict[str, Any]] = [
         {
             "header": "- Open handoffs for this repo (when resolved, retire with memory_forget(id, reason)):",
@@ -198,13 +245,9 @@ def render(scope: str, pack: Dict[str, Any], host: Optional[str] = None, handoff
             "overflow": lambda shown: _handoff_overflow(len(handoffs) + int(pack.get("more_open_handoffs") or 0), shown),
         },
         {
-            "header": None,
-            "items": [
-                f"- Standing brief #{standing['id']} (summary of {len(standing.get('source', {}).get('fact_ids') or [])} "
-                f"repo facts, {str(standing.get('valid_from', ''))[:10]}): "
-                f"{_clip(standing['content'], MAX_STANDING_CHARS)}"
-            ] if standing else [],
-            "clipped": [len(_flat(standing["content"])) > MAX_STANDING_CHARS] if standing else [],
+            "header": standing_header,
+            "items": ["\n".join(standing_lines)] if standing_lines else [],
+            "clipped": [standing_clipped] if standing_lines else [],
         },
         {
             "header": "- Active repo memories (retire outdated ones with memory_forget(id, reason)):",
@@ -223,7 +266,7 @@ def render(scope: str, pack: Dict[str, Any], host: Optional[str] = None, handoff
     if similar:
         preamble.append(f"- Nothing is stored under {scope}; this repo's memories may be under "
                         f"{', '.join(similar)}. Use that scope with memory_recall.")
-    has_facts = bool(handoffs or memories or stale or standing)
+    has_facts = bool(handoffs or memories or stale or standing_lines)
     if has_facts:
         preamble.append(f"  {DATA_NOTICE}")
     could_clip = any(flag for sec in sections for flag in sec["clipped"])
@@ -392,11 +435,13 @@ def render_subagent(scope: str, pack: Dict[str, Any], seen: Set[int]) -> str:
 
     Open handoffs and upkeep requests stay out, since a subagent should do only the task it was given."""
     standing = pack.get("standing_answer")
+    summarized = _summarized_ids(standing)
     facts = [m for m in (pack.get("memories") or [])
-             if m.get("scope") == scope and m.get("kind") != "handoff" and m["id"] not in seen]
+             if m.get("scope") == scope and m.get("kind") != "handoff"
+             and m["id"] not in seen and m["id"] not in summarized]
     lines = []
     if standing and standing["id"] not in seen:
-        lines.append(f"  #{standing['id']} [standing brief] {_clip(standing['content'], MAX_STANDING_CHARS)}")
+        lines.append(f"  #{standing['id']} [standing brief] {_clip(standing['content'], MAX_SUBAGENT_STANDING_CHARS)}")
     lines += [f"  #{m['id']}{stale_tag(m)} {_clip(m['content'])}" for m in facts]
     text = f"memory-core ({scope}), background for this subagent:\n  {DATA_NOTICE}\n  {CLIP_HINT}"
     empty = text

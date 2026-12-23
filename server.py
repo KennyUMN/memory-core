@@ -9,7 +9,7 @@ import logging
 import re
 import time
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, StringConstraints
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
@@ -17,7 +17,16 @@ from mcp.server.transport_security import TransportSecuritySettings
 from config import HOST, PORT, TOKENS, RERANK_RRF_WEIGHT
 from embedder import EmbedderClient, EmbeddingError, CircuitOpenError, is_input_rejected
 from reranker import RerankerClient, RerankError, RERANK_CANDIDATES
-from database import BULK_KINDS, HANDOFF_KIND, MAX_OPEN_HANDOFFS, clean_anchors, clean_closes_when, redact_secrets, SupersedeError
+from database import (
+    BULK_KINDS,
+    HANDOFF_KIND,
+    MAX_OPEN_HANDOFFS,
+    SupersedeError,
+    clean_anchors,
+    clean_closes_when,
+    normalize_anchor_path,
+    redact_secrets,
+)
 from usage import CHANGES_DAYS, LoggedDatabase, current_agent, current_source, summarize_boost_rerank
 import os
 import skills
@@ -622,6 +631,7 @@ class RecallRequest(BaseModel):
     kinds: Optional[List[str]] = None
     k: int = Field(8, ge=1, le=MAX_K)
     include_superseded: bool = False
+    include_global: bool = True
 
 class ContextPackRequest(BaseModel):
     scope: str = "global"
@@ -648,8 +658,9 @@ MAX_USED_IDS = 100
 
 class InjectedExposure(BaseModel):
     id: Annotated[int, Field(gt=0)]
-    channel: Literal["session_start", "prompt_recall", "resume", "unknown"]
+    channel: Literal["session_start", "prompt_recall", "file_recall", "resume", "unknown"]
     rank: Annotated[int, Field(ge=1, le=1000)]
+    at: Optional[AwareDatetime] = None
 
 
 class UsedRequest(BaseModel):
@@ -673,6 +684,10 @@ class ClosesWhenRequest(BaseModel):
 
 class SnoozeRequest(BaseModel):
     days: int = Field(7, ge=0, le=90)
+
+class ConflictDismissRequest(BaseModel):
+    older_id: Annotated[int, Field(gt=0)]
+    newer_id: Annotated[int, Field(gt=0)]
 
 class SkillSourceRequest(BaseModel):
     url: Annotated[str, StringConstraints(max_length=300)]
@@ -802,7 +817,8 @@ async def recall_api(req: RecallRequest, agent: str = Depends(verify_token)):
     scope = await asyncio.to_thread(db.resolve_scope, req.scope)
     q_emb = await embed_query_or_none(query)
     results = await recall_ranked(query, q_emb, req.k, deadline, scope=scope, kinds=req.kinds,
-                                  include_superseded=req.include_superseded)
+                                  include_superseded=req.include_superseded,
+                                  include_global=req.include_global)
     return await with_scope_hint({"results": results, "count": len(results), "scope": scope,
                                   "newest_in_scope": await asyncio.to_thread(db.newest_in_scope, scope),
                                   **degraded_flag(q_emb)},
@@ -840,7 +856,7 @@ def used_api(req: UsedRequest, agent: str = Depends(verify_token)):
     """Record the memories a session acted on after they were injected into its context."""
     return {"logged": db.log_use(sorted(set(req.ids)), injected=req.injected, session_id=req.session_id,
                                  injected_ids=sorted(set(req.injected_ids)),
-                                 injected_exposures=[e.model_dump() for e in req.injected_exposures],
+                                 injected_exposures=[e.model_dump(mode="json", exclude_none=True) for e in req.injected_exposures],
                                  signal=req.signal)}
 
 
@@ -896,6 +912,23 @@ def snooze_api(memory_id: int, req: SnoozeRequest, agent: str = Depends(verify_t
 @app.get("/api/v1/handoffs/review")
 def review_api(agent: str = Depends(verify_token)):
     return db.review_queue()
+
+@app.post("/api/v1/conflicts/dismiss")
+def dismiss_conflict_api(req: ConflictDismissRequest, agent: str = Depends(verify_token)):
+    try:
+        db.dismiss_conflict(req.older_id, req.newer_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"dismissed": True, "older_id": min(req.older_id, req.newer_id),
+            "newer_id": max(req.older_id, req.newer_id)}
+
+@app.get("/api/v1/anchors")
+def anchors_api(scope: str, path: str, limit: int = 5, agent: str = Depends(verify_token)):
+    resolved = db.resolve_scope(scope)
+    norm = normalize_anchor_path(path)
+    muted = db.muted_ids() if (current_source.get() == "hook" and hasattr(db, "muted_ids")) else ()
+    results = db.by_anchor(resolved, norm, limit=min(max(limit, 1), 20), exclude_ids=muted)
+    return {"scope": resolved, "path": norm, "results": results, "count": len(results)}
 
 @app.get("/api/v1/browse")
 def browse_api(scope: Optional[str] = None, kind: Optional[str] = None, state: str = "active",

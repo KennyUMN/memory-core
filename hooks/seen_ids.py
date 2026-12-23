@@ -11,8 +11,8 @@ from typing import Any, Iterable, Optional, Set
 
 SEEN_DIR = Path(tempfile.gettempdir()) / "memory-core-prompt-recall"
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
-# Injected lines start with indentation and "#<id>", the shape recall_use.py also counts.
-INJECTED_ID = re.compile(r"(?m)^\s+#(\d+)\b")
+# Injected lines start with indentation and "#<id>", or the legacy "- Standing brief #<id>" form.
+INJECTED_ID = re.compile(r"(?m)^(?:\s+|-\s+Standing brief\s+)#(\d+)\b")
 
 
 def _path(session_id: Any) -> Optional[Path]:
@@ -45,6 +45,7 @@ def reset(session_id: Any) -> None:
     path = _path(session_id)
     if path:
         path.unlink(missing_ok=True)
+        path.with_suffix(".files").unlink(missing_ok=True)
 
 
 def ids_in(text: str) -> Set[int]:

@@ -105,6 +105,7 @@ class FakeDatabase:
         k: int = 8,
         include_superseded: bool = False,
         exclude_kinds: Optional[Tuple[str, ...]] = None,
+        include_global: bool = True,
     ) -> List[Dict[str, Any]]:
         self.recall_calls.append({
             "query": query,
@@ -113,6 +114,7 @@ class FakeDatabase:
             "kinds": kinds,
             "k": k,
             "exclude_kinds": exclude_kinds,
+            "include_global": include_global,
             "current_agent": current_agent.get(),
             "current_source": current_source.get(),
         })
@@ -128,6 +130,7 @@ class FakeDatabase:
             "kinds": kinds,
             "k": k,
             "exclude_kinds": exclude_kinds,
+            "include_global": include_global,
             "current_agent": current_agent.get(),
             "current_source": current_source.get(),
         })
@@ -693,3 +696,15 @@ async def test_reclassify_api_validates_auth_kind_bulk_and_missing(tmp_path, mon
 
         real.forget(hid, reason="done")
         assert (await client.post(f"/api/v1/memory/{hid}/kind", json={"kind": "decision"}, headers=AUTH_HEADER)).status_code == 404
+
+
+async def test_recall_api_forwards_include_global_flag(fake_db, monkeypatch):
+    monkeypatch.setattr(server.embedder, "embed_query", lambda q: asyncio.sleep(0, [0.1] * 1024))
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        assert (await client.post("/api/v1/recall", json={"query": "deploy", "scope": "project:x"},
+                                  headers=AUTH_HEADER)).status_code == 200
+        assert (await client.post("/api/v1/recall", json={"query": "deploy", "scope": "project:x",
+                                                          "include_global": False},
+                                  headers=AUTH_HEADER)).status_code == 200
+    assert [c["include_global"] for c in fake_db.recall_calls] == [True, False]
